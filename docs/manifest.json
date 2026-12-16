@@ -1,0 +1,11 @@
+{
+  "name": "Beambox bridge",
+  "version": "3",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [{ "path": "firmware/beambox-bridge-v3.bin", "offset": 0 }]
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Beambox mark: an open hexagonal "box" with a beam of speech leaving it to the
+  right, through a waveform and a text cursor, into receding arcs.
+
+  Adaptive icons crop to a circle of roughly 72dp within the 108dp viewport, so
+  everything here stays inside a ~33 unit radius of centre. The detail arcs from
+  the full logo are simplified — at launcher size they would alias into mush.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- The box: hexagon left open on the right so the beam can escape. -->
+    <path
+        android:pathData="M52,37.5 L36,37.5 L27,54 L36,70.5 L52,70.5"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="27" android:startY="70"
+                android:endX="56" android:endY="38">
+                <item android:offset="0" android:color="#FF15161A" />
+                <item android:offset="1" android:color="#FF15161A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Beam: five rays fanning from the box mouth. -->
+    <group>
+        <path android:pathData="M55,54 L82,38" android:strokeWidth="3.2"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M55,54 L84,47" android:strokeWidth="3.2"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M55,54 L85,54" android:strokeWidth="3.2"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M55,54 L84,61" android:strokeWidth="3.2"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M55,54 L82,70" android:strokeWidth="3.2"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+    </group>
+
+    <!-- Waveform sitting in the beam. -->
+    <group>
+        <path android:pathData="M62,49 L62,59" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF" />
+        <path android:pathData="M67,45 L67,63" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF" />
+        <path android:pathData="M72,48 L72,60" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF" />
+    </group>
+
+    <!-- Text cursor: the point of the whole product. -->
+    <group>
+        <path android:pathData="M78,44 L78,64" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M74.5,44 L81.5,44" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+        <path android:pathData="M74.5,64 L81.5,64" android:strokeWidth="2.4"
+            android:strokeLineCap="round" android:fillColor="#00000000"
+            android:strokeColor="#FF15161A" />
+    </group>
+</vector>

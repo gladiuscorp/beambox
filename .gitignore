@@ -1,0 +1,23 @@
+.DS_Store
+# Build output
+build/
+android/.gradle/
+android/.kotlin/
+android/app/.cxx/
+android/local.properties
+android/third_party/
+ios/build/
+ios/Vendor/
+xcuserdata/
+*.xcuserstate
+__pycache__/
+# Signing keys
+android/keystore.properties
+*.jks
+*.keystore
+# Speech models (download or export them yourself)
+models/
+*.onnx
+*.gguf
+ggml-*.bin
+!android/app/src/main/assets/silero_vad.onnx

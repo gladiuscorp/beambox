@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beambox bridge installer</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root { --tomato:#FF5436; --ink:#15161A; --sand:#F5F2EC; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:17px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:var(--sand); }
+  header { background:var(--tomato); padding:28px 20px; }
+  header h1 { margin:0; font-size:28px; }
+  header p { margin:4px 0 0; }
+  main { max-width:680px; margin:0 auto; padding:24px 20px 60px; }
+  h2 { font-size:20px; margin:32px 0 8px; }
+  ol { padding-left:22px; }
+  li { margin:6px 0; }
+  code, kbd { background:#fff; border:1px solid #ddd6ca; border-radius:6px; padding:1px 6px; font-size:15px; }
+  .install { background:#fff; border-radius:14px; padding:20px; margin:20px 0; }
+  esp-web-install-button button[slot=activate] { background:var(--ink); color:#fff; border:0; border-radius:999px; padding:12px 24px; font-size:17px; cursor:pointer; }
+  .note { color:#5b5a57; font-size:15px; }
+  a { color:var(--ink); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Beambox bridge installer</h1>
+  <p>Put the Beambox firmware on your own ESP32-S3 board, from this page.</p>
+</header>
+<main>
+  <h2>1. Plug in the board</h2>
+  <ol>
+    <li>Use Chrome or Edge on a computer. Safari and Firefox cannot talk to USB boards.</li>
+    <li>Plug the board in by its <code>COM</code> / <code>UART</code> port, not the <code>USB</code> one.</li>
+  </ol>
+
+  <div class="install">
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Install</button>
+      <span slot="unsupported">This browser can't install firmware. Open this page in Chrome or Edge on a computer.</span>
+      <span slot="not-allowed">Open this page over https to install.</span>
+    </esp-web-install-button>
+    <p class="note">Choose the board's port when asked. If nothing appears, hold the board's
+      <kbd>BOOT</kbd> button while plugging it in, then try again.</p>
+  </div>
+
+  <h2>2. Get your passkey</h2>
+  <p>On first start the board makes its own random six-digit passkey. Nobody else has it.</p>
+  <ol>
+    <li>Move the cable to the board's <code>USB</code> port and plug it into the computer you want to type on.</li>
+    <li>Open any text editor there (Notes, Notepad, TextEdit).</li>
+    <li>Press the board's <kbd>BOOT</kbd> button. It types <code>Beambox passkey: 123456</code>.</li>
+  </ol>
+  <p class="note">Right after installing, <b>Logs &amp; Console</b> on this page shows it too.
+    Holding <kbd>BOOT</kbd> for 10 seconds forgets all paired devices and makes a new passkey.</p>
+
+  <h2>3. Pair your phone</h2>
+  <p>In the Beambox app, tap the connection chip, pick <b>Beambox</b> and enter the passkey.
+    Then dictate, tap Send, and the board types wherever your cursor is.</p>
+
+  <p class="note">Source code, app downloads and instructions:
+    <a href="https://github.com/gladiuscorp/beambox">github.com/gladiuscorp/beambox</a>.
+    Beambox is not a medical device.</p>
+</main>
+</body>
+</html>
