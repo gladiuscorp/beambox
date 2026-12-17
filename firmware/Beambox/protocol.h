@@ -20,7 +20,27 @@
 
 // Monotonically increasing bridge firmware version. Android compares this
 // against its bundled Beambox.ino.bin to offer one-tap BLE OTA updates.
-#define BMB_FW_VERSION 3
+#define BMB_FW_VERSION 4
+
+// Firmware embeds this tag so anyone holding an image (the apps, this board
+// checking an OTA) can read its version from the bytes themselves.
+#define BMB_STR_(x) #x
+#define BMB_STR(x) BMB_STR_(x)
+#define BMB_VERSION_TAG_PREFIX "BEAMBOX_FW_VERSION="
+
+// Signed OTA images: the firmware binary followed by an 80-byte trailer.
+//   [0..71]  ECDSA P-256 / SHA-256 signature of the binary, DER, zero padded
+//   [72]     signature length in bytes
+//   [73..79] magic "BMBSIG1"
+// The SHA-256 in CTL_OTA_BEGIN covers binary + trailer; the signature covers
+// the binary alone and is checked against the public key in ota_pubkey.h.
+#define BMB_SIG_TRAILER_LEN 80
+#define BMB_SIG_MAGIC "BMBSIG1"
+
+// Control bytes that ride in the TEXT stream:
+//   0x11-0x14  cursor down/up/left/right
+//   0x15       soft line break: Shift+Enter. Inserts a line in editors and
+//              chat boxes without submitting. Older firmware drops it.
 
 // CTL opcodes
 enum : uint8_t {
@@ -62,6 +82,11 @@ enum : uint8_t {
   RESULT_NOTHING  = 0x06,
   RESULT_OTA_FAIL = 0x07,
   RESULT_OTA_HASH = 0x08,
+  RESULT_OTA_SIG  = 0x09,  // image not signed with the Beambox release key
+  RESULT_OTA_OLD  = 0x0A,  // image is older than the running firmware
+  // The computer went away (cable pulled, sleep, Bluetooth host dropped) part
+  // way through typing. The undoable count says how much did get typed.
+  RESULT_HOST_LOST = 0x0B,
 };
 
 // Host-state ladder. USB HID carries no notion of input focus, so this is as

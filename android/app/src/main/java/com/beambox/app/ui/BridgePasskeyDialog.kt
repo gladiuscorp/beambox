@@ -43,7 +43,7 @@ fun BridgePasskeyDialog(
         title = { Text("Pair with $deviceName") },
         text = {
             Column {
-                Text("Enter the bridge's six-digit passkey. To see it, open a notes app on the computer the bridge is plugged into and press the BOOT button on the bridge: it types the passkey there. You only need it once.")
+                Text("Enter the bridge's six-digit passkey. To see it, plug the bridge's COM port into a computer, open the web installer's Logs & Console (or any serial monitor at 115200 baud) and press BOOT: the passkey appears there for two minutes. A bridge you bought came with its passkey. You only need it once.")
                 Spacer(Modifier.height(16.dp))
                 OutlinedTextField(
                     value = code,

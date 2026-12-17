@@ -40,8 +40,16 @@ computer, plug the board in by its `COM` port, and click **Install**.
 
 ```bash
 arduino-cli core install esp32:esp32 && arduino-cli lib install NimBLE-Arduino
+python3 tools/firmware_signing.py keygen   # once: your own update-signing key
+./tools/build_firmware.sh                  # compile, sign, copy to the iOS app
 ./tools/flash.sh
 ```
+
+Updates over Bluetooth must be signed. The bridge refuses an image that is not signed
+by the key in `firmware/Beambox/ota_pubkey.h`, or that is older than what it runs.
+`keygen` writes your private key to `~/.beambox/firmware-signing-key.pem` and your
+public key into `ota_pubkey.h`, so bridges you flash accept updates you build. Back the
+private key up offline. Flashing over a USB cable never needs a signature.
 
 `flash.sh` sets **USB Mode to `USB-OTG (TinyUSB)`**. With the default
 `Hardware CDC and JTAG` the board shows up as a serial port instead of a keyboard and
@@ -55,19 +63,20 @@ type on. The computer sees a new keyboard; nothing needs installing there.
 The first time the board starts, it makes up its own random six-digit passkey and keeps
 it. There is no shared default, so nobody nearby can pair with your board.
 
-To see it, open any text editor on the computer the board is plugged into (Notes,
-Notepad, TextEdit…) and **press the board's `BOOT` button**. The board types:
+To see it, open the web installer's **Logs & Console** (or any serial monitor on the
+`COM` port at 115200 baud) and **press the board's `BOOT` button**. For the next two
+minutes it prints:
 
 ```
-Beambox passkey: 123456
+Beambox BLE pairing passkey: 123456
 ```
 
-The web installer's **Logs & Console** also shows it, and so does the `COM` port at
-115200 baud.
+The board never types the passkey into the computer: anyone at that computer could
+read it.
 
 | Button | What happens |
 |---|---|
-| Press `BOOT` | Types the passkey, and lets a new phone pair for the next 2 minutes |
+| Press `BOOT` | Lets a new phone pair for the next 2 minutes, and prints the passkey on the `COM` port |
 | Hold `BOOT` for 10 s | Forgets every paired phone and computer, makes a **new** passkey, and restarts (the light blinks white). Do this before giving the board away. |
 
 ### 4. Install the app and pair
@@ -282,8 +291,9 @@ Japanese will not work.
 **Security.** Anything that can write to the BLE characteristics can type arbitrary keystrokes
 into your computer. The firmware therefore requires a bonded, authenticated, MITM-protected
 link, and the app bonds explicitly before writing. Pairing uses a random per-device passkey
-stored in NVS, which only someone holding the board can read (BOOT button or the UART
-port). Do not relax `setSecurityAuth`.
+stored in NVS, which only someone holding the board can read over its UART port. A
+seller can seal a board (`BEAMBOX-SEAL` on UART) so it never prints the passkey again.
+Bluetooth firmware updates must carry an ECDSA P-256 signature (see `tools/firmware_signing.py`). Do not relax `setSecurityAuth`.
 
 **Model download.** Weights come from a pinned whisper.cpp revision on HuggingFace over
 HTTPS. Downloads enforce secure redirects, available-storage checks, exact lengths, the GGML

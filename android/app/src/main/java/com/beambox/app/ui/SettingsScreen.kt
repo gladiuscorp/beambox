@@ -387,18 +387,49 @@ internal fun SettingsScreen(
                 Text(
                     "Last resort for a character the remote session refuses to type. "
                         + "Copy it once on the computer, and the bridge sends Ctrl+V "
-                        + "(Cmd+V on Mac) wherever it appears. Only one character, and it "
-                        + "breaks if you copy something else.",
+                        + "(Cmd+V on Mac) wherever it appears. Warning: it pastes whatever "
+                        + "is on the computer's clipboard at that moment, which may be "
+                        + "something private. Off in Clinical Safety Mode.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                SwitchSetting("Press Enter when done", settings.pressEnter) {
-                    onChange(settings.copy(pressEnter = it))
+                SwitchSetting("Clinical Safety Mode", settings.clinicalSafety) {
+                    onChange(settings.copy(clinicalSafety = it))
                 }
-                SwitchSetting("Send when dictation stops", settings.autoSend) {
-                    onChange(settings.copy(autoSend = it))
+                Text(
+                    "For confidential dictation. Every send asks first and shows which bridge "
+                        + "and computer the text goes to. Never presses Enter, never pastes the "
+                        + "clipboard, never sends on its own, never erases text on the computer, "
+                        + "and warns about characters that cannot be typed. Nothing is saved on "
+                        + "the phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                SwitchSetting("Press Enter when done", settings.pressEnter && !settings.clinicalSafety) {
+                    if (!settings.clinicalSafety) onChange(settings.copy(pressEnter = it))
                 }
+                SwitchSetting("Send when dictation stops", settings.autoSend && !settings.clinicalSafety) {
+                    if (!settings.clinicalSafety) onChange(settings.copy(autoSend = it))
+                }
+                SwitchSetting("New lines don't submit (Shift+Enter)", settings.softLineBreaks || settings.clinicalSafety) {
+                    if (!settings.clinicalSafety) onChange(settings.copy(softLineBreaks = it))
+                }
+                Text(
+                    "Saying \"new line\" or \"new paragraph\" types Shift+Enter, which adds a line "
+                        + "in documents and chat boxes without sending the message.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                SwitchSetting("Save unsent text on this phone", settings.keepDrafts && !settings.clinicalSafety) {
+                    if (!settings.clinicalSafety) onChange(settings.copy(keepDrafts = it))
+                }
+                Text(
+                    "Keeps text you have not sent yet, so it survives the app closing. "
+                        + "Sent text is never saved. Off keeps everything in memory only.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 Text(
                     if (settings.silenceStopSeconds == 0) "Stop on silence: off"
@@ -407,7 +438,8 @@ internal fun SettingsScreen(
                 )
                 Text(
                     "Off keeps listening until you tap Stop (up to 15 minutes). "
-                        + "Enable to stop and send after a quiet pause; quiet speech may count as silence.",
+                        + "Enable to stop after a quiet pause; it sends only if \"Send when dictation stops\" "
+                        + "is on. Quiet speech may count as silence.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

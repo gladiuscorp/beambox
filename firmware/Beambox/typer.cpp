@@ -87,7 +87,7 @@ void typerSetLayout(KbdLayout l) { gLayout = l; }
 // ('@', '!', parentheses) while unshifted letters pass through fine.
 static const uint8_t kShiftFlag = 0x80;   // SHIFT bit in the layout tables
 
-static void writeAscii(uint8_t c);
+static bool writeAscii(uint8_t c);
 
 static inline void tick() { if (gDelay) delay(gDelay); else delayMicroseconds(800); }
 
@@ -122,20 +122,24 @@ static bool layoutOverride(uint8_t c, uint8_t& keycode, uint8_t& mods) {
   return false;
 }
 
-static void writeAscii(uint8_t c) {
+// Returns false when the character has no key on this layout, so the caller
+// can report it as dropped instead of the text silently losing it.
+static bool writeAscii(uint8_t c) {
   uint8_t okey, omods;
   if (layoutOverride(c, okey, omods)) {
     // Keycode 0 marks a character with no known position on this layout.
-    if (okey != 0) emitKey(okey, omods, gDelay > 8 ? gDelay : 8);
-    return;
+    if (okey == 0) return false;
+    emitKey(okey, omods, gDelay > 8 ? gDelay : 8);
+    return true;
   }
   const uint8_t entry = KeyboardLayout_en_US[c];
   const uint8_t keycode = entry & 0x3F;
-  if (!keycode) return;                       // not typable on this layout
+  if (!keycode) return false;                 // not typable on this layout
   uint8_t mods = 0;
   if (entry & kShiftFlag) mods |= MOD_SHIFT;
   if (entry & 0x40)       mods |= MOD_ALTGR;
   emitKey(keycode, mods, gDelay > 8 ? gDelay : 8);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,11 +283,11 @@ static void pasteFromClipboard() {
   emitKey(0x19 /* V */, mod, hold);
 }
 
-// Routes one ASCII character by the current strategy.
-static void emitAscii(uint8_t c) {
-  if (gPasteChar != 0 && c == gPasteChar) pasteFromClipboard();
-  else if (gAltCodes && gOS == OS_WINDOWS && isAsciiPunct(c)) altCode(c);
-  else writeAscii(c);
+// Routes one ASCII character by the current strategy. False: nothing typed.
+static bool emitAscii(uint8_t c) {
+  if (gPasteChar != 0 && c == gPasteChar) { pasteFromClipboard(); return true; }
+  if (gAltCodes && gOS == OS_WINDOWS && isAsciiPunct(c)) { altCode(c); return true; }
+  return writeAscii(c);
 }
 
 static bool unicodeEscape(uint32_t cp) {
@@ -310,11 +314,21 @@ static bool unicodeEscape(uint32_t cp) {
 
 // ---------------------------------------------------------------------------
 TypeResult typerWriteUtf8(const uint8_t* buf, size_t len) {
-  TypeResult r{0, 0, 0};
+  TypeResult r{0, 0, 0, false};
   size_t i = 0;
   while (i < len) {
+    // A pulled cable or a sleeping computer must end the message here, so the
+    // phone hears "stopped after N" rather than a success it never got.
+    if (!typerTargetReady()) { r.hostLost = true; break; }
     uint32_t cp;
     i += utf8Next(buf + i, len - i, &cp);
+
+    if (cp == 0x15) {
+      // Soft line break: Shift+Enter adds a line without submitting a chat
+      // message or form, which a bare Enter would.
+      emitKey(KC_ENTER, MOD_SHIFT, gDelay > 8 ? gDelay : 8);
+      tick(); r.typed++; r.keystrokes++; continue;
+    }
 
     if (cp == '\n' || cp == '\r') {
       // Collapse CRLF so a commit does not fire two Returns.
@@ -342,7 +356,9 @@ TypeResult typerWriteUtf8(const uint8_t* buf, size_t len) {
       tick(); r.typed++; r.keystrokes++; continue;
     }
     if (cp >= 0x20 && cp < 0x7F) {
-      emitAscii((uint8_t)cp); tick(); r.typed++; r.keystrokes++; continue;
+      if (emitAscii((uint8_t)cp)) { tick(); r.typed++; r.keystrokes++; }
+      else r.dropped++;
+      continue;
     }
     if (cp < 0x20) { continue; }  // other control chars: drop silently
 
@@ -351,8 +367,12 @@ TypeResult typerWriteUtf8(const uint8_t* buf, size_t len) {
       // so count what was actually sent, not what was requested.
       // Transliterations contain shifted characters too — "(TM)", "!=" — so
       // they must go through the same staging.
-      for (const char* s = sub; *s; s++) { emitAscii((uint8_t)*s); tick(); r.keystrokes++; }
-      r.typed++; continue;
+      bool all = true;
+      for (const char* s = sub; *s; s++) {
+        if (emitAscii((uint8_t)*s)) { tick(); r.keystrokes++; } else all = false;
+      }
+      if (all) r.typed++; else r.dropped++;
+      continue;
     }
     if (unicodeEscape(cp)) { r.typed++; r.keystrokes++; tick(); continue; }
     r.dropped++;
@@ -412,7 +432,12 @@ void typerProbeQuoteHash() {
 
 void typerPressEnter() { emitKey(KC_ENTER, 0, gDelay > 8 ? gDelay : 8); }
 
-void typerBackspace(uint16_t count) {
+uint16_t typerBackspace(uint16_t count) {
   const uint8_t hold = gDelay > 8 ? gDelay : 8;
-  for (uint16_t i = 0; i < count; i++) { emitKey(KC_BACKSPACE, 0, hold); tick(); }
+  uint16_t i = 0;
+  for (; i < count; i++) {
+    if (!typerTargetReady()) break;
+    emitKey(KC_BACKSPACE, 0, hold); tick();
+  }
+  return i;
 }

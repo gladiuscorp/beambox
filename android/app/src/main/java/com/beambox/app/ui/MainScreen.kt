@@ -190,6 +190,28 @@ fun MainScreen(
         }
     }
 
+    ui.confirmSend?.let { c ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = vm::dismissSendConfirmation,
+            title = { Text("Type ${c.characters} characters?") },
+            text = {
+                Column {
+                    Text(c.destination)
+                    if (c.untypable.isNotEmpty()) {
+                        Text(
+                            "These can't be typed on that computer and will be left out: " +
+                                c.untypable.joinToString(" "),
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = vm::confirmSend) { Text("Type it") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = vm::dismissSendConfirmation) { Text("Cancel") } },
+        )
+    }
+
     LaunchedEffect(ui.notice) {
         ui.notice?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Long); vm.dismissNotice() }
     }
@@ -332,7 +354,7 @@ fun MainScreen(
                 ui = ui,
                 canSend = status.canSend,
                 onMic = { if (onNeedAudioPermission()) vm.toggleRecording() },
-                onSend = vm::send,
+                onSend = { vm.send() },
                 onCancelSend = vm::cancelSend,
             )
         }

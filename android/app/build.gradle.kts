@@ -6,10 +6,12 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// Bundle the compiled ESP32-S3 bridge binary so Android can push updates over BLE OTA.
+// Bundle the signed ESP32-S3 bridge image (tools/build_firmware.sh) so Android can
+// push updates over BLE OTA. The version shown in the app is read from the image
+// itself, and must match protocol.h, so the label can never drift from the bytes.
 val firmwareAssetsDir = layout.buildDirectory.dir("generated/firmwareAssets")
 val prepareFirmwareAssets by tasks.registering {
-    val binFile = rootProject.file("../firmware/build/Beambox.ino.bin")
+    val binFile = rootProject.file("../firmware/build/Beambox.signed.bin")
     val protoFile = rootProject.file("../firmware/Beambox/protocol.h")
     inputs.file(protoFile)
     if (binFile.exists()) inputs.file(binFile)
@@ -19,12 +21,16 @@ val prepareFirmwareAssets by tasks.registering {
         outDir.deleteRecursively()
         outDir.mkdirs()
         if (binFile.exists()) {
-            binFile.copyTo(File(outDir, "bridge-firmware.bin"), overwrite = true)
-            val version = Regex("""#define\s+BMB_FW_VERSION\s+(\d+)""")
+            val bytes = binFile.readBytes()
+            val tags = Regex("""BEAMBOX_FW_VERSION=(\d+);""")
+                .findAll(String(bytes, Charsets.ISO_8859_1)).map { it.groupValues[1] }.toSet()
+            val source = Regex("""#define\s+BMB_FW_VERSION\s+(\d+)""")
                 .find(protoFile.readText())?.groupValues?.get(1)
-            if (version != null) {
-                File(outDir, "bridge-firmware-version.txt").writeText(version)
+            require(tags.size == 1 && tags.first() == source) {
+                "Bridge image version $tags does not match protocol.h ($source). Run tools/build_firmware.sh."
             }
+            binFile.copyTo(File(outDir, "bridge-firmware.bin"), overwrite = true)
+            File(outDir, "bridge-firmware-version.txt").writeText(tags.first())
         }
     }
 }

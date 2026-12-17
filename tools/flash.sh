@@ -7,6 +7,10 @@
 set -euo pipefail
 
 FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=default"
+# BEAMBOX_ERASE=1 wipes all flash first, NVS included: the board forgets its
+# passkey, pairings and sealed flag, and makes a new passkey on first boot.
+UPLOAD_FQBN="$FQBN"
+if [ "${BEAMBOX_ERASE:-}" = "1" ]; then UPLOAD_FQBN="$FQBN,EraseFlash=all"; fi
 SKETCH="$(cd "$(dirname "$0")/.." && pwd)/firmware/Beambox"
 
 PORT="${1:-}"
@@ -35,5 +39,5 @@ BUILD_DIR="$(cd "$(dirname "$0")/.." && pwd)/firmware/build"
 echo "Compiling…"
 arduino-cli compile -b "$FQBN" --output-dir "$BUILD_DIR" "$SKETCH"
 echo "Uploading to $PORT…"
-arduino-cli upload -b "$FQBN" -p "$PORT" --input-dir "$BUILD_DIR" "$SKETCH"
+arduino-cli upload -b "$UPLOAD_FQBN" -p "$PORT" --input-dir "$BUILD_DIR" "$SKETCH"
 echo "Done. Move the cable to the board's USB port to use it as a keyboard."

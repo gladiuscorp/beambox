@@ -7,7 +7,11 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** What the text box held, kept on disk so a crash or process kill does not lose it. */
+/**
+ * Unsent text, kept on disk so a crash or process kill does not lose it. Text that has been
+ * typed on the computer is never kept, and nothing is kept with Clinical Safety Mode on or
+ * "Save unsent text" off.
+ */
 data class Draft(val transcript: String, val typedChars: Int)
 
 /**
@@ -27,9 +31,16 @@ class DraftStore(context: Context) {
         }.onFailure { Log.w("beambox-draft", "Could not read draft", it) }.getOrNull()
     }
 
+    /** Removes the saved draft and any half-written temp copy. */
+    suspend fun delete() = withContext(Dispatchers.IO) {
+        tmp.delete()
+        file.delete()
+    }
+
     suspend fun save(draft: Draft) = withContext(Dispatchers.IO) {
         runCatching {
             if (draft.transcript.isEmpty()) {
+                tmp.delete()
                 file.delete()
                 return@runCatching
             }

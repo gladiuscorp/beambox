@@ -81,6 +81,19 @@ struct ContentView: View {
             )) {
                 TutorialView { app.tutorialDone = true }
             }
+            .alert(
+                "Type \(app.pendingSend?.characters ?? 0) characters?",
+                isPresented: Binding(get: { app.pendingSend != nil }, set: { if !$0 { app.pendingSend = nil } }),
+                presenting: app.pendingSend
+            ) { _ in
+                Button("Type it") { Task { await app.confirmPendingSend() } }
+                Button("Cancel", role: .cancel) { app.pendingSend = nil }
+            } message: { c in
+                Text(c.untypable.isEmpty
+                     ? c.destination
+                     : c.destination + "\n\nThese can't be typed on that computer and will be left out: "
+                        + c.untypable.joined(separator: " "))
+            }
             .alert("Beambox", isPresented: Binding(
                 get: { app.error != nil }, set: { if !$0 { app.error = nil } }
             )) {

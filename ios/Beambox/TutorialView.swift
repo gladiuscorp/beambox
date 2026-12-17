@@ -14,7 +14,7 @@ private let pages = [
     Page(icon: "arrow.down.circle", title: "Download a speech model",
          body: "Open Settings and pick a model. Small English (190 MB) is a good start; larger models are more accurate but slower. Use Wi-Fi and keep Beambox open until it finishes."),
     Page(icon: "dot.radiowaves.left.and.right", title: "Pair the bridge",
-         body: "Tap the connection chip at the top, choose your bridge, and enter its six-digit passkey when iOS asks. To see the passkey, open a notes app on the computer and press the bridge's BOOT button: it types the passkey there. After that it reconnects by itself. The chip reads Ready when the bridge is paired and plugged into a computer."),
+         body: "Tap the connection chip at the top, choose your bridge, and enter its six-digit passkey when iOS asks. To see the passkey, plug the bridge's COM port into a computer, open the web installer's Logs & Console and press BOOT. After that it reconnects by itself. The chip reads Ready when the bridge is paired and plugged into a computer."),
     Page(icon: "mic.fill", title: "Dictate and send",
          body: "Tap Dictate, speak, then tap Stop. Fix anything you like, then tap Send. Say “period”, “comma” or “new line” for punctuation. Always read the text before you send it."),
 ]

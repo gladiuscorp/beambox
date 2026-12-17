@@ -18,6 +18,7 @@ struct TypeResult {
   uint16_t typed;       // codepoints successfully emitted
   uint16_t dropped;     // codepoints no strategy could produce on this host
   uint16_t keystrokes;  // characters actually sent; what an undo must erase
+  bool     hostLost;    // the target stopped accepting keys part way through
 };
 
 void typerBegin();
@@ -62,5 +63,6 @@ bool typerTargetReady();
 TypeResult typerWriteUtf8(const uint8_t* buf, size_t len);
 void typerPressEnter();
 
-// Erases `count` characters with backspaces.
-void typerBackspace(uint16_t count);
+// Erases up to `count` characters with backspaces; returns how many were sent
+// (fewer if the computer went away part way).
+uint16_t typerBackspace(uint16_t count);

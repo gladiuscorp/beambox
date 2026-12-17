@@ -51,6 +51,16 @@ data class Settings(
      * flashes before the saved value has loaded.
      */
     val tutorialDone: Boolean = true,
+    /**
+     * One switch for dictating confidential text: confirm every send and show where it
+     * goes, never press Enter or paste the clipboard, never erase on the computer, and
+     * warn about characters the bridge cannot type.
+     */
+    val clinicalSafety: Boolean = false,
+    /** Spoken new lines become Shift+Enter, which does not submit forms or chats. */
+    val softLineBreaks: Boolean = true,
+    /** Keep unsent text on the phone so a crash does not lose it. Sent text is never kept. */
+    val keepDrafts: Boolean = true,
 ) {
     /** Keep English-only weights from being selected for another language. */
     fun withLanguage(code: String): Settings = copy(
@@ -98,6 +108,9 @@ class SettingsStore(private val context: Context) {
         val device = stringPreferencesKey("last_device")
         val medAsrTerms = booleanPreferencesKey("medasr_terms_accepted")
         val tutorialDone = booleanPreferencesKey("tutorial_done")
+        val clinicalSafety = booleanPreferencesKey("clinical_safety")
+        val softLineBreaks = booleanPreferencesKey("soft_line_breaks")
+        val keepDrafts = booleanPreferencesKey("keep_drafts")
     }
 
     val flow: Flow<Settings> = context.dataStore.data.map { p ->
@@ -141,6 +154,9 @@ class SettingsStore(private val context: Context) {
             lastDevice = p[K.device] ?: "",
             medAsrTermsAccepted = p[K.medAsrTerms] ?: false,
             tutorialDone = p[K.tutorialDone] ?: false,
+            clinicalSafety = p[K.clinicalSafety] ?: false,
+            softLineBreaks = p[K.softLineBreaks] ?: true,
+            keepDrafts = p[K.keepDrafts] ?: true,
         )
     }
 
@@ -197,6 +213,9 @@ class SettingsStore(private val context: Context) {
             p[K.device] = s.lastDevice
             p[K.medAsrTerms] = s.medAsrTermsAccepted
             p[K.tutorialDone] = s.tutorialDone
+            p[K.clinicalSafety] = s.clinicalSafety
+            p[K.softLineBreaks] = s.softLineBreaks
+            p[K.keepDrafts] = s.keepDrafts
         }
     }
 }

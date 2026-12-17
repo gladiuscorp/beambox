@@ -16,8 +16,14 @@
 #include <USBHIDKeyboard.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/pk.h>
 #include "protocol.h"
 #include "typer.h"
+#include "ota_pubkey.h"
+
+// Read back by the apps and by OTA checks; printing it at boot keeps the
+// linker from discarding it.
+static const char kVersionTag[] = BMB_VERSION_TAG_PREFIX BMB_STR(BMB_FW_VERSION) ";";
 
 // ---- user settings ---------------------------------------------------------
 static const char*    kDeviceName = "Beambox";
@@ -86,13 +92,72 @@ static volatile bool gOtaCommit = false;
 static uint32_t gOtaExpected = 0;
 static uint32_t gOtaReceived = 0;
 static uint8_t  gOtaExpectedSha[32];
-static mbedtls_sha256_context gOtaSha;
+static mbedtls_sha256_context gOtaSha;     // whole upload: image + signature trailer
+static mbedtls_sha256_context gOtaImgSha;  // image alone, what the signature covers
+static uint32_t gOtaImageLen = 0;
+static uint8_t  gOtaTrailer[BMB_SIG_TRAILER_LEN];
 static uint32_t gRebootAt = 0;
+
+// Finds "BEAMBOX_FW_VERSION=<n>;" in the incoming image (KMP over the stream),
+// so an older build can be refused before it is ever booted.
+static const char kTagPrefix[] = BMB_VERSION_TAG_PREFIX;
+static uint8_t  gTagFail[sizeof(kTagPrefix)];
+static uint8_t  gTagMatched = 0;
+static bool     gTagInDigits = false;
+static bool     gTagDone = false;
+static int32_t  gOtaNewVersion = -1;
+
+static void tagScanReset() {
+  const size_t n = sizeof(kTagPrefix) - 1;
+  gTagFail[0] = 0;
+  for (size_t i = 1, k = 0; i < n; i++) {
+    while (k && kTagPrefix[i] != kTagPrefix[k]) k = gTagFail[k - 1];
+    if (kTagPrefix[i] == kTagPrefix[k]) k++;
+    gTagFail[i] = k;
+  }
+  gTagMatched = 0; gTagInDigits = false; gTagDone = false; gOtaNewVersion = -1;
+}
+
+static void tagScan(const uint8_t* p, size_t n) {
+  const size_t plen = sizeof(kTagPrefix) - 1;
+  for (size_t i = 0; i < n && !gTagDone; i++) {
+    const char c = (char)p[i];
+    if (gTagInDigits) {
+      if (c >= '0' && c <= '9' && gOtaNewVersion < 100000) {
+        gOtaNewVersion = (gOtaNewVersion < 0 ? 0 : gOtaNewVersion * 10) + (c - '0');
+      } else {
+        gTagDone = (c == ';' && gOtaNewVersion >= 0);
+        if (!gTagDone) { gOtaNewVersion = -1; gTagInDigits = false; gTagMatched = 0; }
+      }
+      continue;
+    }
+    while (gTagMatched && c != kTagPrefix[gTagMatched]) gTagMatched = gTagFail[gTagMatched - 1];
+    if (c == kTagPrefix[gTagMatched]) gTagMatched++;
+    if (gTagMatched == plen) { gTagInDigits = true; gTagMatched = 0; }
+  }
+}
+
+// Verifies the trailer's signature over the image digest with the release key.
+static bool otaSignatureValid(const uint8_t imageDigest[32]) {
+  if (memcmp(gOtaTrailer + 73, BMB_SIG_MAGIC, 7) != 0) return false;
+  const uint8_t sigLen = gOtaTrailer[72];
+  if (sigLen == 0 || sigLen > 72) return false;
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  bool ok = mbedtls_pk_parse_public_key(&pk, (const unsigned char*)kOtaPublicKeyPem,
+                                        strlen(kOtaPublicKeyPem) + 1) == 0
+         && mbedtls_pk_can_do(&pk, MBEDTLS_PK_ECKEY)
+         && mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, imageDigest, 32,
+                              gOtaTrailer, sigLen) == 0;
+  mbedtls_pk_free(&pk);
+  return ok;
+}
 
 static void otaAbortInternal() {
   if (!gOtaActive) return;
   Update.abort();
   mbedtls_sha256_free(&gOtaSha);
+  mbedtls_sha256_free(&gOtaImgSha);
   gOtaActive = false;
   gOtaCommit = false;
   gOtaExpected = 0;
@@ -115,9 +180,19 @@ static bool isPairingWindowOpen() {
 //   slow red    - the phone is listening to you
 //   fast blue   - text arriving from the phone
 //   fast green  - the board is typing into the computer
+static void notifyStat();
+
 static void ledTask(void*) {
   bool on = false;
+  uint32_t lastTypingBeat = 0;
   for (;;) {
+    // loop() is busy typing for the whole message, so its heartbeat stops. A
+    // status frame every second from here tells the phone "still typing", so
+    // it waits instead of timing out and inviting a duplicate send.
+    if (gState == ST_TYPING && millis() - lastTypingBeat >= 1000) {
+      lastTypingBeat = millis();
+      notifyStat();
+    }
     uint8_t r = 0, g = 0, b = 0;
     uint32_t halfPeriodMs = 0;
 
@@ -148,10 +223,33 @@ static uint16_t gTransaction = 0;
 static uint8_t  gResult = RESULT_NONE;
 
 // A public, shared passkey would let any nearby phone pair and type arbitrary
-// keystrokes. Each bridge generates its own the first time it boots, keeps it
-// in NVS, and hands it to the owner two ways, neither needing a serial cable:
-// it prints it on UART at every boot (the web installer shows that console),
-// and pressing the board's BOOT button types it into the computer.
+// keystrokes. Each bridge generates its own the first time it boots and keeps
+// it in NVS. It is never typed into the computer.
+//
+// Unsealed (a board you flashed yourself): the passkey is printed on the UART
+// port while pairing is open, which the web installer's console shows.
+// Sealed (a board that was sold): the seller's provisioning tool read the
+// passkey once, recorded it, and sent BEAMBOX-SEAL over UART. From then on the
+// board never prints it; the owner got it from the seller. Only erasing the flash
+// (physical access plus a cable to the UART port) unseals a board.
+static bool gSealed = false;
+
+static bool loadSealed() {
+  Preferences prefs;
+  prefs.begin("beambox", true);
+  const bool sealed = prefs.getBool("sealed", false);
+  prefs.end();
+  return sealed;
+}
+
+static void sealBoard() {
+  Preferences prefs;
+  prefs.begin("beambox", false);
+  prefs.putBool("sealed", true);
+  prefs.end();
+  gSealed = true;
+}
+
 static uint32_t loadPasskey(bool& generated, bool forceNew = false) {
   Preferences prefs;
   prefs.begin("beambox", false);
@@ -248,8 +346,16 @@ class OtaCB : public NimBLECharacteristicCallbacks {
       notifyStat();
       return;
     }
-    const size_t written = Update.write(const_cast<uint8_t*>(v.data()), n);
-    if (written != n) {
+    // Bytes before gOtaImageLen are firmware and go to flash; the rest is the
+    // signature trailer, kept in RAM for the check at commit.
+    const uint8_t* data = v.data();
+    size_t imgPart = 0;
+    if (gOtaReceived < gOtaImageLen) {
+      imgPart = gOtaImageLen - gOtaReceived;
+      if (imgPart > n) imgPart = n;
+    }
+    size_t written = imgPart ? Update.write(const_cast<uint8_t*>(data), imgPart) : 0;
+    if (written != imgPart) {
       otaAbortInternal();
       taskENTER_CRITICAL(&gStateMux);
       gState = ST_ERROR; gResult = RESULT_OTA_FAIL;
@@ -257,7 +363,15 @@ class OtaCB : public NimBLECharacteristicCallbacks {
       notifyStat();
       return;
     }
-    mbedtls_sha256_update(&gOtaSha, v.data(), n);
+    if (imgPart) {
+      mbedtls_sha256_update(&gOtaImgSha, data, imgPart);
+      tagScan(data, imgPart);
+    }
+    if (n > imgPart) {
+      const uint32_t at = gOtaReceived + imgPart - gOtaImageLen;
+      memcpy(gOtaTrailer + at, data + imgPart, n - imgPart);
+    }
+    mbedtls_sha256_update(&gOtaSha, data, n);
     gOtaReceived += n;
   }
 };
@@ -284,7 +398,7 @@ class CtlCB : public NimBLECharacteristicCallbacks {
                           | ((uint32_t)v[2] << 8)
                           | ((uint32_t)v[3] << 16)
                           | ((uint32_t)v[4] << 24);
-      if (size == 0 || !Update.begin(size, U_FLASH)) {
+      if (size <= BMB_SIG_TRAILER_LEN || !Update.begin(size - BMB_SIG_TRAILER_LEN, U_FLASH)) {
         taskENTER_CRITICAL(&gStateMux);
         gState = ST_ERROR; gResult = RESULT_OTA_FAIL;
         taskEXIT_CRITICAL(&gStateMux);
@@ -294,6 +408,11 @@ class CtlCB : public NimBLECharacteristicCallbacks {
       memcpy(gOtaExpectedSha, v.data() + 5, 32);
       mbedtls_sha256_init(&gOtaSha);
       mbedtls_sha256_starts(&gOtaSha, 0);
+      mbedtls_sha256_init(&gOtaImgSha);
+      mbedtls_sha256_starts(&gOtaImgSha, 0);
+      memset(gOtaTrailer, 0, sizeof(gOtaTrailer));
+      tagScanReset();
+      gOtaImageLen = size - BMB_SIG_TRAILER_LEN;
       gOtaExpected = size;
       gOtaReceived = 0;
       gOtaActive = true;
@@ -484,7 +603,13 @@ void setup() {
   bool generatedPasskey;
   const uint32_t passkey = loadPasskey(generatedPasskey);
   gPasskey = passkey;
-  Serial.printf("\nBeambox BLE pairing passkey: %06lu\n", (unsigned long)passkey);
+  gSealed = loadSealed();
+  Serial.printf("\n%s\n", kVersionTag);
+  if (gSealed) {
+    Serial.println("Beambox sealed: the pairing passkey is in the owner's order email.");
+  } else {
+    Serial.printf("Beambox BLE pairing passkey: %06lu\n", (unsigned long)passkey);
+  }
   pinMode(kBootPin, INPUT_PULLUP);
 
   Keyboard.begin();
@@ -582,8 +707,21 @@ void setup() {
 // Serial commands, for diagnosing host keyboard behaviour without involving the
 // phone: 'p' types the '@' probe wherever the host's focus currently is.
 static void pollSerialCommands() {
+  static char line[24];
+  static size_t lineLen = 0;
   while (Serial.available()) {
     const int c = Serial.read();
+    // Whole-line commands, sent by a seller's provisioning tool.
+    if (c == '\n' || c == '\r') {
+      line[lineLen] = 0;
+      if (strcmp(line, "BEAMBOX-SEAL") == 0) {
+        sealBoard();
+        Serial.println("Beambox sealed");
+      }
+      lineLen = 0;
+      continue;
+    }
+    if (lineLen < sizeof(line) - 1) line[lineLen++] = (char)c; else lineLen = 0;
     if (c == 'u' || c == 's') {
       // Types the characters that move between US and UK layouts, under the
       // chosen layout, so the remap can be verified without the phone.
@@ -634,24 +772,12 @@ static void pollSerialCommands() {
 // Every ESP32-S3 dev board has one (GPIO0). After boot it is an ordinary input,
 // and pressing it needs the board in your hand, which is the whole point:
 //
-//   press        - types "Beambox passkey: 123456" into whatever is focused on
-//                  the computer (open Notes or Notepad first) and accepts new
-//                  phones for another 2 minutes
-//   hold 10 s    - forgets every paired phone and computer and makes a new
-//                  passkey (for giving the board to someone else), then restarts
-
-static void typePasskey() {
-  char line[40];
-  snprintf(line, sizeof(line), "Beambox passkey: %06lu", (unsigned long)gPasskey);
-  Serial.println(line);
-  if (typerTargetReady()) {
-    taskENTER_CRITICAL(&gStateMux); gState = ST_TYPING; taskEXIT_CRITICAL(&gStateMux);
-    typerWriteUtf8((const uint8_t*)line, strlen(line));
-    taskENTER_CRITICAL(&gStateMux); gState = ST_IDLE; taskEXIT_CRITICAL(&gStateMux);
-  } else {
-    Serial.println("No computer ready to type into; passkey shown here only.");
-  }
-}
+//   press        - accepts new phones for another 2 minutes. Nothing is typed:
+//                  an accidental press must never put the passkey on screen.
+//   hold 10 s    - forgets every paired phone and computer, then restarts.
+//                  A sealed board keeps its passkey, so the code in the
+//                  owner's email still works. An unsealed board you flashed
+//                  yourself also makes a new passkey (shown on its UART port).
 
 static void pollBootButton() {
   static bool     wasDown = false;
@@ -663,9 +789,11 @@ static void pollBootButton() {
   if (down && !wasDown) { downAt = now; resetDone = false; }
   if (down && !resetDone && now - downAt >= kResetHoldMs) {
     resetDone = true;
-    Serial.println("BOOT held: forgetting all paired devices and making a new passkey.");
-    bool generated;
-    loadPasskey(generated, /*forceNew=*/true);
+    Serial.println("BOOT held: forgetting all paired devices.");
+    if (!gSealed) {
+      bool generated;
+      loadPasskey(generated, /*forceNew=*/true);
+    }
     NimBLEDevice::deleteAllBonds();
     // White blink so the holder knows to let go.
     for (int i = 0; i < 6; i++) {
@@ -674,12 +802,10 @@ static void pollBootButton() {
     }
     ESP.restart();
   }
-  // Act on release, so a long hold does not first type the passkey.
   if (!down && wasDown && !resetDone && now - downAt >= 50 && now - downAt < kResetHoldMs) {
     gPairingUntil = now + kPairingWindowMs;
     gPairingWindowClosed = false;
     Serial.printf("Pairing open for %lus.\n", (unsigned long)(kPairingWindowMs / 1000));
-    typePasskey();
     gStatusDirty = true;
   }
   wasDown = down;
@@ -720,7 +846,7 @@ void loop() {
   // once in setup(), which is lost if no serial monitor was attached yet — and
   // without it there is no way to complete the first pairing.
   static uint32_t lastPasskeyPrint = 0;
-  if (isPairingWindowOpen() && millis() - lastPasskeyPrint > 3000) {
+  if (!gSealed && isPairingWindowOpen() && millis() - lastPasskeyPrint > 3000) {
     lastPasskeyPrint = millis();
     Serial.printf("Beambox pairing passkey: %06lu  (%lus left to pair)\n",
                   (unsigned long)gPasskey,
@@ -756,15 +882,15 @@ void loop() {
     const bool ready = typerTargetReady();
     if (ready) {
       r = typerWriteUtf8(gBuf, commitLen);
-      if (commitEnter) { typerPressEnter(); r.keystrokes++; }
+      if (commitEnter && !r.hostLost) { typerPressEnter(); r.keystrokes++; }
     }
 
     taskENTER_CRITICAL(&gStateMux);
     if (ready) {
       gLastTyped = r.typed;
       gUndoable = r.keystrokes;
-      gResult = r.dropped ? RESULT_DROPPED : RESULT_OK;
-      gState = r.dropped ? ST_ERROR : ST_IDLE;
+      gResult = r.hostLost ? RESULT_HOST_LOST : (r.dropped ? RESULT_DROPPED : RESULT_OK);
+      gState = (r.hostLost || r.dropped) ? ST_ERROR : ST_IDLE;
     } else {
       gState = ST_ERROR;      // no host ready — nothing was typed
       gResult = RESULT_NO_USB;
@@ -810,9 +936,10 @@ void loop() {
 
   if (doUndo) {
     notifyStat();
-    const bool ready = typerTargetReady();
-    if (ready) typerBackspace(undoCount);
+    const uint16_t erased = typerTargetReady() ? typerBackspace(undoCount) : 0;
+    const bool ready = erased == undoCount;
     taskENTER_CRITICAL(&gStateMux);
+    gUndoable = (uint16_t)(undoCount - erased);
     if (ready) {
       gUndoable = 0;            // an undo is not itself undoable
       gResult = RESULT_OK;
@@ -832,9 +959,20 @@ void loop() {
     bool ok = false;
     uint8_t failResult = RESULT_OTA_FAIL;
     if (gOtaActive && gOtaReceived == gOtaExpected) {
+      uint8_t imageDigest[32];
       mbedtls_sha256_finish(&gOtaSha, digest);
+      mbedtls_sha256_finish(&gOtaImgSha, imageDigest);
       if (memcmp(digest, gOtaExpectedSha, 32) != 0) {
         failResult = RESULT_OTA_HASH;
+        Update.abort();
+      } else if (!otaSignatureValid(imageDigest)) {
+        // Anything that can write the OTA characteristic still cannot install
+        // firmware that was not signed with the Beambox release key.
+        failResult = RESULT_OTA_SIG;
+        Update.abort();
+      } else if (!gTagDone || gOtaNewVersion < BMB_FW_VERSION) {
+        // No downgrades: an old image could bring back fixed weaknesses.
+        failResult = RESULT_OTA_OLD;
         Update.abort();
       } else if (Update.end(true)) {
         ok = true;
@@ -842,6 +980,7 @@ void loop() {
         Update.abort();
       }
       mbedtls_sha256_free(&gOtaSha);
+      mbedtls_sha256_free(&gOtaImgSha);
     } else {
       otaAbortInternal();
     }

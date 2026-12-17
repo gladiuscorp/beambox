@@ -21,11 +21,16 @@ enum Proto {
     static let fUsbReady: UInt8 = 0x01, fHostAwake: UInt8 = 0x02, fHidBound: UInt8 = 0x04
     static let fBleHost: UInt8 = 0x08, fTargetBle: UInt8 = 0x10
 
-    static let stIdle: UInt8 = 0x00, stError: UInt8 = 0xFF
+    static let stIdle: UInt8 = 0x00, stTyping: UInt8 = 0x02, stError: UInt8 = 0xFF
 
     static let resultOK = 0x00, resultOverflow = 0x02, resultNoUsb = 0x03, resultDropped = 0x04
     static let resultBusy = 0x05, resultNothing = 0x06
     static let resultOtaFail = 0x07, resultOtaHash = 0x08
+    static let resultOtaSig = 0x09, resultOtaOld = 0x0A, resultHostLost = 0x0B
+
+    /// In the TEXT stream: Shift+Enter, a line break that does not submit (firmware 4+).
+    static let softBreak: Character = "\u{15}"
+    static let softBreakMinFirmware = 4
 
     static let maxTextBytes = 8192
 }
@@ -188,6 +193,13 @@ final class BridgeLink: NSObject, ObservableObject {
     private var configuredDelayMs = 6
     private var userDisconnected = false
     private var lastFrame: StatusFrame?
+    /// When the bridge last reported it was typing; while recent, a slow commit is not a timeout.
+    private var lastTypingAt = Date.distantPast
+
+    /// Changes on every connect and disconnect. Undo checks it, so a reconnect
+    /// (maybe to another computer, another window) never erases anything there.
+    var connectionGeneration: Int { connectionGen }
+    var connectedFirmwareVersion: Int? { firmwareVersion }
 
     private static let savedKey = "bridge.identifier"
     private var savedIdentifier: UUID? {
@@ -470,6 +482,14 @@ final class BridgeLink: NSObject, ObservableObject {
             defer { if transactionWaiter?.id == id { transactionWaiter = nil } }
             guard await write(ctlChar, [op, UInt8(id & 0xFF), UInt8(id >> 8)]) else { return 0x100 }
             if let code = await waiter.wait(seconds: timeout) { return code }
+            // Firmware 4+ reports every second while it types. Long text with
+            // slow punctuation can outlast any estimate, so keep waiting while
+            // the bridge says it is still typing rather than report a failure
+            // that invites a duplicate send.
+            let hardDeadline = Date().addingTimeInterval(30 * 60)
+            while Date() < hardDeadline, Date().timeIntervalSince(lastTypingAt) < 4 {
+                if let code = await waiter.wait(seconds: 2) { return code }
+            }
             // Notifications are not guaranteed: PING asks the bridge to repeat
             // its last result before reporting an ambiguous timeout.
             if await control(Proto.ping), let code = await waiter.wait(seconds: 3) { return code }
@@ -486,6 +506,12 @@ final class BridgeLink: NSObject, ObservableObject {
         case Proto.resultNothing: throw BridgeError(message: "The bridge has nothing to undo")
         case Proto.resultOtaFail: throw BridgeError(message: "Bridge firmware update failed")
         case Proto.resultOtaHash: throw BridgeError(message: "Bridge firmware checksum mismatch")
+        case Proto.resultOtaSig: throw BridgeError(message: "The bridge refused firmware that is not signed by Beambox")
+        case Proto.resultOtaOld: throw BridgeError(message: "The bridge refused older firmware than it is running")
+        case Proto.resultHostLost:
+            throw BridgeError(
+                message: "The computer disconnected part way through typing. Your text is kept; check what arrived before sending again",
+                mayHaveTyped: true)
         case 0x100: throw BridgeError(message: "Bridge did not confirm the request", mayHaveTyped: typing)
         case 0x101: throw BridgeError(message: "Bridge disconnected before confirming", mayHaveTyped: typing)
         case 0x102: throw BridgeError(message: "Timed out waiting for the bridge", mayHaveTyped: typing)
@@ -611,6 +637,7 @@ extension BridgeLink: CBPeripheralDelegate {
             }
             guard c.uuid == Proto.stat, let frame = StatusFrame(data) else { return }
             lastFrame = frame
+            if frame.state == Proto.stTyping { lastTypingAt = Date() }
             if case .connected(let name, _, _, _, let fw, let ota) = state {
                 state = .connected(
                     name: name, host: frame.host, undoable: frame.undoable,

@@ -128,8 +128,15 @@ struct SettingsView: View {
                         ForEach(HostOS.allCases) { Text($0.label).tag($0) }
                     }
 
+                    Toggle("Clinical Safety Mode", isOn: $app.clinicalSafety)
                     Toggle("Press Enter after typing", isOn: $app.pressEnter)
+                        .disabled(app.clinicalSafety)
                     Toggle("Send when dictation stops", isOn: $app.autoSend)
+                        .disabled(app.clinicalSafety)
+                    Toggle("New lines don't submit (Shift+Enter)", isOn: $app.softLineBreaks)
+                        .disabled(app.clinicalSafety)
+                    Toggle("Save unsent text on this iPhone", isOn: $app.keepDrafts)
+                        .disabled(app.clinicalSafety)
 
                     Stepper(
                         app.sendDelaySeconds == 0
@@ -149,7 +156,7 @@ struct SettingsView: View {
                         Text("Paste character")
                         Spacer()
                         TextField("Off", text: Binding(
-                            get: { app.pasteChar },
+                            get: { app.clinicalSafety ? "" : app.pasteChar },
                             set: { app.pasteChar = String($0.prefix(1)) }
                         ))
                         .multilineTextAlignment(.trailing)
@@ -162,7 +169,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Typing")
                 } footer: {
-                    Text("Set UK if @ swaps with quotes. Paste character sends Cmd/Ctrl+V for one tricky symbol. Raise keystroke delay if characters go missing.")
+                    Text("Clinical Safety Mode asks before every send and shows where the text goes; it never presses Enter, pastes, sends by itself or saves text on the phone. Shift+Enter line breaks add a line without submitting a chat or form. Set UK if @ swaps with quotes. Paste character sends Cmd/Ctrl+V for one tricky symbol, pasting whatever is on the computer's clipboard, which may be private. Raise keystroke delay if characters go missing. Stop on silence only sends by itself if \"Send when dictation stops\" is on.")
                 }
 
                 if Config.bundledFirmwareURL != nil {
@@ -239,7 +246,9 @@ private struct BridgeFirmwareSection: View {
 
     @ViewBuilder
     private func updateButton(bundled: Int) -> some View {
-        if case .connected(_, _, _, _, let version, let supportsOta) = link.state, supportsOta {
+        // The bridge refuses older firmware than it runs, so only offer equal or newer.
+        if case .connected(_, _, _, _, let version, let supportsOta) = link.state, supportsOta,
+           bundled > 0, (version ?? 0) <= bundled {
             let label = (version != nil && version! < bundled)
                 ? "Update bridge to v\(bundled)"
                 : "Reinstall bridge firmware (v\(bundled))"

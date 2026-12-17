@@ -43,6 +43,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep dictated text out of the recent-apps thumbnail. Screenshots still work.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         // Dark status-bar icons in both themes: they sit on the tomato top bar.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(

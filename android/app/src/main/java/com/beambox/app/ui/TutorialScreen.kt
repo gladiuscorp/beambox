@@ -71,8 +71,8 @@ private val pages = listOf(
         Icons.Default.Bluetooth,
         "Pair the bridge",
         "Tap the connection chip at the top, choose your bridge, and enter its " +
-            "six-digit passkey. To see it, open a notes app on the computer and press the " +
-            "bridge's BOOT button: it types the passkey there. After that it reconnects " +
+            "six-digit passkey. To see it, plug the bridge's COM port into a computer, open " +
+            "the web installer's Logs & Console and press BOOT. After that it reconnects " +
             "by itself. The chip reads " +
             "Ready when the bridge is paired and plugged into a computer.",
     ),

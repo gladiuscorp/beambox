@@ -39,7 +39,7 @@ struct DevicesView: View {
                 } header: {
                     Text("Nearby bridges")
                 } footer: {
-                    Text("The first time, iOS asks for the bridge's six-digit passkey. To see it, open a notes app on the computer the bridge is plugged into and press the bridge's BOOT button: it types the passkey there. After that it reconnects by itself.")
+                    Text("The first time, iOS asks for the bridge's six-digit passkey. To see it, plug the bridge's COM port into a computer, open the web installer's Logs & Console (or any serial monitor at 115200 baud) and press BOOT: the passkey appears there for two minutes. After that it reconnects by itself.")
                 }
             }
             .navigationTitle("Bridge")

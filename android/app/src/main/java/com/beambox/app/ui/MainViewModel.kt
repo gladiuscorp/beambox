@@ -24,6 +24,7 @@ import com.beambox.app.audio.SileroVad
 import com.beambox.app.ble.BeamboxLink
 import com.beambox.app.ble.BridgeOperationException
 import com.beambox.app.ble.Discovered
+import com.beambox.app.ble.HostOs
 import com.beambox.app.ble.HostState
 import com.beambox.app.ble.LinkState
 import com.beambox.app.ble.OutputTarget
@@ -35,6 +36,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -82,6 +85,15 @@ data class UiState(
     val notice: String? = null,
     /** MedASR was imported in the store edition before its terms were accepted. */
     val importedMedAsrNeedsTerms: Boolean = false,
+    /** Waiting for the user to confirm a send (Clinical Safety Mode or untypable text). */
+    val confirmSend: SendConfirmation? = null,
+)
+
+/** What the confirm dialog shows: where the text goes and what will not survive the trip. */
+data class SendConfirmation(
+    val destination: String,
+    val characters: Int,
+    val untypable: Set<String>,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -168,20 +180,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var reviewedText = ""
 
+    /**
+     * Whether [UiState.typedChars] still describes text this app typed into the
+     * window that has focus now. Cleared whenever the bridge disconnects or the
+     * app restarts; only then is deleting a word allowed to send backspaces.
+     */
+    private var mirrorTrusted = false
+
     init {
         viewModelScope.launch {
             // Bring back whatever was in the box when the app last died, then keep
             // the disk copy current. Restore first so the empty initial state never
             // overwrites the saved draft.
-            drafts.load()?.let { d ->
-                if (_ui.value.transcript.isEmpty()) {
-                    reviewedText = d.transcript
-                    _ui.value = _ui.value.copy(transcript = d.transcript, typedChars = d.typedChars)
+            // A restored draft is unsent text only. What the computer holds now
+            // is unknown (another document may have focus), so the mirror starts
+            // at zero: nothing is ever erased there on the strength of old state.
+            val saved = settingsStore.flow.first()
+            if (saved.keepDrafts && !saved.clinicalSafety) {
+                drafts.load()?.let { d ->
+                    if (_ui.value.transcript.isEmpty()) {
+                        reviewedText = d.transcript
+                        _ui.value = _ui.value.copy(transcript = d.transcript, typedChars = 0)
+                    }
                 }
+            } else {
+                drafts.delete()
             }
-            _ui.map { Draft(it.transcript, it.typedChars) }
+            combine(_ui, _settings) { ui, st ->
+                // Sent text is never kept on disk; only what is still unsent is.
+                val unsent = ui.typedChars < ui.transcript.length
+                if (st.keepDrafts && !st.clinicalSafety && unsent) ui.transcript else ""
+            }
                 .distinctUntilChanged()
-                .collect { drafts.save(it) }
+                .collect { text -> if (text.isEmpty()) drafts.delete() else drafts.save(Draft(text, 0)) }
         }
         viewModelScope.launch {
             ModelDownloader.states.collect { map ->
@@ -193,6 +224,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     downloads = map,
                 )
             }
+        }
+        viewModelScope.launch {
+            // After any disconnect the focused window may have changed: stop
+            // treating the app's text as a mirror of it.
+            link.state.collect { if (it !is LinkState.Connected) mirrorTrusted = false }
         }
         viewModelScope.launch {
             ModelDownloader.completed.collect { finishedId ->
@@ -274,6 +310,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             transcript = next,
             typedChars = typed.coerceAtMost(next.length),
         )
+        if (eraseOnHost > 0 && (!mirrorTrusted || _settings.value.clinicalSafety)) {
+            _ui.value = _ui.value.copy(notice = "Removed in the app only. The computer's text was not changed.")
+            return
+        }
         if (eraseOnHost > 0 && link.state.value is LinkState.Connected) {
             viewModelScope.launch {
                 if (!link.backspace(eraseOnHost)) {
@@ -648,9 +688,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             pcm.size / Recorder.SAMPLE_RATE.toFloat(), took / 1000f,
                         ),
                     )
-                    // A silence stop is an explicit "I have finished dictating",
-                    // so it sends whether or not auto-send is on.
-                    if ((s.autoSend || endedBySilence) && TranscriptText.hasContent(txt)) send()
+                    // Only auto-send sends by itself. A silence stop ends recording,
+                    // nothing more: with auto-send off the user still reviews and
+                    // taps Send.
+                    if (s.effectiveAutoSend && TranscriptText.hasContent(txt)) send()
                 },
                 onFailure = {
                     _ui.value = _ui.value.copy(phase = Phase.IDLE, error = it.message)
@@ -813,8 +854,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (link.connect(address)) {
                 updateSettings { it.copy(lastDevice = address) }
                 val s = _settings.value
-                link.applySettings(s.hostOs, s.keyDelayMs, s.pressEnter, false,
-                s.outputTarget, s.pasteChar.firstOrNull(), s.hostLayout)
+                link.applySettings(s.hostOs, s.keyDelayMs, s.effectivePressEnter, false,
+                s.outputTarget, s.effectivePasteChar.firstOrNull(), s.hostLayout)
                 link.ping()
             }
         }
@@ -828,11 +869,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(phase = Phase.IDLE, countdown = 0, statusLine = "Cancelled")
     }
 
-    fun send() {
+    /** Typing goes ahead only after the user saw where it goes. */
+    fun confirmSend() {
+        _ui.value = _ui.value.copy(confirmSend = null)
+        send(confirmed = true)
+    }
+
+    fun dismissSendConfirmation() { _ui.value = _ui.value.copy(confirmSend = null) }
+
+    fun send(confirmed: Boolean = false) {
         val plan = SendPlan.of(_ui.value.transcript, _ui.value.typedChars)
         val text = plan.text
         val resending = plan.resending
         if (!TranscriptText.hasContent(text) || _ui.value.phase !in setOf(Phase.IDLE)) return
+        if (!confirmed) {
+            val st = _settings.value
+            val untypable = TypingSafety.untypable(text, st.hostOs, st.hostLayout)
+            if (st.clinicalSafety || untypable.isNotEmpty()) {
+                val conn = link.state.value as? LinkState.Connected
+                val via = if (st.outputTarget == OutputTarget.Bluetooth) "as a Bluetooth keyboard" else "over its USB cable"
+                val os = when (st.hostOs) { HostOs.MAC -> "Mac"; HostOs.WINDOWS -> "Windows"; HostOs.LINUX -> "Linux" }
+                _ui.value = _ui.value.copy(
+                    confirmSend = SendConfirmation(
+                        destination = if (conn == null) "No bridge connected"
+                            else "${conn.deviceName}, typing $via into the $os computer's focused window " +
+                                "(${st.hostLayout.label} layout)",
+                        characters = text.length,
+                        untypable = untypable,
+                    ),
+                )
+                return
+            }
+        }
         learnFromEdits()
         // The mirror counts from where this send starts: the whole text for a repeat.
         val typedBefore = if (resending) 0 else _ui.value.typedChars
@@ -885,8 +953,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val s = _settings.value
-            if (!link.applySettings(s.hostOs, s.keyDelayMs, s.pressEnter, false,
-                s.outputTarget, s.pasteChar.firstOrNull(), s.hostLayout)) {
+            if (!link.applySettings(s.hostOs, s.keyDelayMs, s.effectivePressEnter, false,
+                s.outputTarget, s.effectivePasteChar.firstOrNull(), s.hostLayout)) {
                 _ui.value = _ui.value.copy(
                     phase = Phase.IDLE,
                     statusLine = "",
@@ -905,14 +973,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             for ((i, piece) in pieces.withIndex()) {
                 val last = i == pieces.lastIndex
                 if (pieces.size > 1 && !link.applySettings(s.hostOs, s.keyDelayMs,
-                        s.pressEnter && last, false, s.outputTarget,
-                        s.pasteChar.firstOrNull(), s.hostLayout)
+                        s.effectivePressEnter && last, false, s.outputTarget,
+                        s.effectivePasteChar.firstOrNull(), s.hostLayout)
                 ) {
                     failure = IllegalStateException("Could not apply bridge settings")
                     break
                 }
                 val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
-                val result = link.sendText(piece) { p ->
+                val fw = (link.state.value as? LinkState.Connected)?.firmwareVersion
+                val wire = TypingSafety.bridgeText(piece, s.effectiveSoftBreaks, fw)
+                val result = link.sendText(wire) { p ->
                     val pct = ((sentBytes + p * pieceBytes) / totalBytes * 100).roundToInt()
                     _ui.value = _ui.value.copy(statusLine = "Sending $pct%")
                 }
@@ -928,6 +998,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val error = failure
+            mirrorTrusted = error == null || sentChars > 0 ||
+                (error as? BridgeOperationException)?.mayHaveTyped == true
             if (error == null) {
                 // The text stays put: it now mirrors the latest copy on the computer, so
                 // deleting a word still erases the characters just before the cursor.
@@ -1019,14 +1091,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // auto-reconnect permanently.
                 val idle = state is LinkState.Disconnected || state is LinkState.Error
                 if (address.isNotBlank() && idle) {
-                    Log.d("beambox-auto", "attempting $address from $state")
+                    if (BuildConfig.DEBUG) Log.d("beambox-auto", "attempting $address from $state")
                     if (link.connect(address, waitForBridge = true)) {
                         Log.d("beambox-auto", "connected")
                         backoffMs = 2_000L
                         val s = _settings.value
                         link.applySettings(
-                            s.hostOs, s.keyDelayMs, s.pressEnter, false,
-                            s.outputTarget, s.pasteChar.firstOrNull(), s.hostLayout,
+                            s.hostOs, s.keyDelayMs, s.effectivePressEnter, false,
+                            s.outputTarget, s.effectivePasteChar.firstOrNull(), s.hostLayout,
                         )
                         link.ping()
                     } else {

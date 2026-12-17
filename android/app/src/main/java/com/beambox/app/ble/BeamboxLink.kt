@@ -86,6 +86,13 @@ object Proto {
     const val RESULT_NOTHING = 0x06
     const val RESULT_OTA_FAIL = 0x07
     const val RESULT_OTA_HASH = 0x08
+    const val RESULT_OTA_SIG = 0x09
+    const val RESULT_OTA_OLD = 0x0A
+    const val RESULT_HOST_LOST = 0x0B
+
+    /** In the TEXT stream: Shift+Enter, a line break that does not submit (firmware 4+). */
+    const val SOFT_BREAK = '\u0015'
+    const val SOFT_BREAK_MIN_FIRMWARE = 4
 
     const val MAX_TEXT_BYTES = 8192
 }
@@ -221,6 +228,8 @@ class BeamboxLink(private val context: Context) {
     private var host = HostState.NoUsb
     private var undoable = 0
     private var configuredDelayMs = 6
+    /** When the bridge last said it was typing; while recent, a slow commit is not a timeout. */
+    @Volatile private var lastTypingAt = 0L
 
     private data class PendingWrite(
         val characteristic: UUID,
@@ -440,6 +449,7 @@ class BeamboxLink(private val context: Context) {
             val frame = decodeStatusFrame(value) ?: return
             host = frame.host
             undoable = frame.undoable
+            if (frame.state == Proto.ST_TYPING) lastTypingAt = android.os.SystemClock.elapsedRealtime()
             (_state.value as? LinkState.Connected)?.let {
                 _state.value = it.copy(
                     host = host,
@@ -763,6 +773,16 @@ class BeamboxLink(private val context: Context) {
             }
 
             var code = withTimeoutOrNull(timeoutMs) { waiter.done.await() }
+            // Firmware 4+ sends a status frame every second while it types. A
+            // long message with slow punctuation can outlast any estimate, so
+            // keep waiting as long as the bridge says it is still typing,
+            // rather than reporting a failure that invites a duplicate send.
+            val hardDeadline = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
+            while (code == null && android.os.SystemClock.elapsedRealtime() < hardDeadline &&
+                android.os.SystemClock.elapsedRealtime() - lastTypingAt < 4_000L
+            ) {
+                code = withTimeoutOrNull(2_000) { waiter.done.await() }
+            }
             // Notifications are not guaranteed delivery. A PING asks firmware
             // to replay its retained terminal transaction before we report an
             // ambiguous timeout to the user.
@@ -796,6 +816,19 @@ class BeamboxLink(private val context: Context) {
                 )
                 Proto.RESULT_OTA_HASH -> Result.failure(
                     BridgeOperationException("Bridge firmware checksum mismatch"),
+                )
+                Proto.RESULT_OTA_SIG -> Result.failure(
+                    BridgeOperationException("The bridge refused firmware that is not signed by Beambox"),
+                )
+                Proto.RESULT_OTA_OLD -> Result.failure(
+                    BridgeOperationException("The bridge refused older firmware than it is running"),
+                )
+                Proto.RESULT_HOST_LOST -> Result.failure(
+                    BridgeOperationException(
+                        "The computer disconnected part way through typing. Your text is kept; " +
+                            "check what arrived before sending again",
+                        mayHaveTyped = true,
+                    ),
                 )
                 RESULT_PROTOCOL_MISMATCH -> Result.failure(
                     BridgeOperationException("Bridge firmware is outdated; flash the matching firmware"),

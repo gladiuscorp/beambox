@@ -15,9 +15,14 @@ final class AppModel: ObservableObject {
     private let liveWhisper = WhisperEngine()
 
     @Published var phase: Phase = .idle
-    @Published var transcript: String = UserDefaults.standard.string(forKey: "draft") ?? "" {
-        didSet { UserDefaults.standard.set(transcript, forKey: "draft") }
+    /// The text box. Unsent text is kept in a protected file (not UserDefaults,
+    /// not backups) unless Clinical Safety Mode or "Save unsent text" says not to.
+    /// A successful send removes what was typed, so sent text is never kept.
+    @Published var transcript: String = "" {
+        didSet { saveDraft() }
     }
+    /// Waiting for the user to confirm where the text goes before it is typed.
+    @Published var pendingSend: SendConfirmation?
     /// Provisional text shown while speaking when live preview is enabled.
     @Published var livePreview: String = ""
     @Published var statusLine: String = ""
@@ -46,9 +51,20 @@ final class AppModel: ObservableObject {
     @AppStorage("liveModel") var liveModelID = WhisperModel.baseEn.rawValue
     @AppStorage("liveBeamSize") var liveBeamSize = 3
     @AppStorage("spokenPunctuation") var spokenPunctuation = true
-    @AppStorage("vocabulary") var vocabulary = ""
+    @Published var vocabulary = "" {
+        didSet { ProtectedStore.write("vocabulary.txt", vocabulary) }
+    }
+    @AppStorage("clinicalSafety") var clinicalSafety = false {
+        didSet { saveDraft() }
+    }
+    @AppStorage("softLineBreaks") var softLineBreaks = true
+    @AppStorage("keepDrafts") var keepDrafts = true {
+        didSet { saveDraft() }
+    }
     @AppStorage("beamSize") var beamSize = 1
-    @AppStorage("correctionsData") private var correctionsData = ""
+    private var correctionsData = "" {
+        didSet { ProtectedStore.write("corrections.txt", correctionsData) }
+    }
     @AppStorage("tutorialDone") var tutorialDone = false
 
     @Published private(set) var corrections: [Correction] = []
@@ -87,7 +103,23 @@ final class AppModel: ObservableObject {
     private var liveTask: Task<Void, Never>?
     private var sendDelayTask: Task<Void, Never>?
 
+    /// Connection the last send went over; Undo refuses after a reconnect,
+    /// because the focused window on the computer may have changed.
+    private var lastSentGeneration = -1
+
     init() {
+        // Earlier versions kept these in UserDefaults: unencrypted at that layer
+        // and included in backups. Move them, then delete the old copies.
+        ProtectedStore.migrate(defaultsKey: "draft", to: "draft.txt")
+        ProtectedStore.migrate(defaultsKey: "vocabulary", to: "vocabulary.txt")
+        ProtectedStore.migrate(defaultsKey: "correctionsData", to: "corrections.txt")
+        vocabulary = ProtectedStore.read("vocabulary.txt") ?? ""
+        correctionsData = ProtectedStore.read("corrections.txt") ?? ""
+        if keepDrafts && !clinicalSafety {
+            transcript = ProtectedStore.read("draft.txt") ?? ""
+        } else {
+            ProtectedStore.write("draft.txt", "")
+        }
         corrections = Corrections.decode(correctionsData)
         recorder.onInterrupted = { [weak self] in
             Task { @MainActor [weak self] in
@@ -287,7 +319,8 @@ final class AppModel: ObservableObject {
         }
         phase = .idle
 
-        if producedText, (autoSend || fromSilence), link.isConnected {
+        // Only auto-send sends by itself. A silence stop just ends recording.
+        if producedText, autoSend, !clinicalSafety, link.isConnected {
             await send()
         }
     }
@@ -342,7 +375,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func send() async {
+    func confirmPendingSend() async {
+        pendingSend = nil
+        await send(confirmed: true)
+    }
+
+    func send(confirmed: Bool = false) async {
         if sendCountdown != nil {
             cancelSendCountdown()
             return
@@ -352,6 +390,19 @@ final class AppModel: ObservableObject {
         guard link.isConnected else {
             error = "Connect to your bridge first"
             return
+        }
+        if !confirmed {
+            let untypable = TypingSafety.untypable(text, os: hostOS, layout: hostLayout)
+            if clinicalSafety || !untypable.isEmpty {
+                let name: String
+                if case .connected(let n, _, _, _, _, _) = link.state { name = n } else { name = "Bridge" }
+                let via = outputTarget == .bluetooth ? "as a Bluetooth keyboard" : "over its USB cable"
+                pendingSend = SendConfirmation(
+                    destination: "\(name), typing \(via) into the \(hostOS.label) computer's focused window (\(hostLayout.label) layout)",
+                    characters: text.count,
+                    untypable: untypable)
+                return
+            }
         }
         if sendDelaySeconds > 0 {
             let task = Task { [weak self] in
@@ -379,31 +430,45 @@ final class AppModel: ObservableObject {
         phase = .sending
         statusLine = "Sending…"
         defer { phase = .idle }
-        let configured = await link.applySettings(
-            os: hostOS,
-            keyDelayMs: keyDelayMs,
-            pressEnter: pressEnter,
-            target: outputTarget,
-            layout: hostLayout,
-            pasteChar: pasteChar.first
-        )
-        guard configured else {
-            error = "Could not configure the bridge"
-            statusLine = ""
-            return
-        }
+        let enter = pressEnter && !clinicalSafety
+        let paste = clinicalSafety ? nil : pasteChar.first
+        // The bridge holds 8,192 bytes per commit, so long dictation goes in
+        // pieces; Enter, if on, is pressed only after the last.
+        let pieces = TypingSafety.split(text, maxBytes: Proto.maxTextBytes)
+        let generation = link.connectionGeneration
+        var typedCount = 0
         do {
-            try await link.send(text) { [weak self] p in
-                self?.statusLine = p < 1 ? "Sending… \(Int(p * 100))%" : "Typing…"
+            for (index, piece) in pieces.enumerated() {
+                let last = index == pieces.count - 1
+                guard await link.applySettings(
+                    os: hostOS, keyDelayMs: keyDelayMs, pressEnter: enter && last,
+                    target: outputTarget, layout: hostLayout, pasteChar: paste
+                ) else {
+                    throw BridgeError(message: "Could not configure the bridge", mayHaveTyped: typedCount > 0)
+                }
+                let wire = TypingSafety.bridgeText(
+                    piece, softBreaks: softLineBreaks || clinicalSafety,
+                    firmwareVersion: link.connectedFirmwareVersion)
+                let before = typedCount
+                try await link.send(wire) { [weak self] p in
+                    let done = Double(before) + p * Double(piece.count)
+                    self?.statusLine = "Sending… \(Int(done / Double(max(1, text.count)) * 100))%"
+                }
+                typedCount += piece.count
             }
             learnCorrections(from: text)
             lastHeardTranscript = nil
             lastSentCount = text.count
-            transcript = ""
+            lastSentGeneration = generation
+            removeTyped(text)
             statusLine = "Typed \(text.count) characters"
         } catch let e as BridgeError {
-            // Keep the text: the user may want to fix and resend it.
-            if e.mayHaveTyped { lastSentCount = text.count }
+            // Keep the text: delivery is uncertain, and the user may want to
+            // check the computer, fix and resend it.
+            if e.mayHaveTyped || typedCount > 0 {
+                lastSentCount = text.count
+                lastSentGeneration = generation
+            }
             error = e.message
             statusLine = ""
         } catch {
@@ -412,8 +477,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Removes what was just typed from the box, keeping anything the user
+    /// added or changed while the bridge was typing.
+    private func removeTyped(_ sent: String) {
+        if transcript == sent {
+            transcript = ""
+        } else if transcript.hasPrefix(sent) {
+            transcript = String(transcript.dropFirst(sent.count))
+                .trimmingCharacters(in: .whitespaces)
+        } else {
+            statusLine = "Typed. Your edits made while sending are kept."
+        }
+    }
+
+    private func saveDraft() {
+        ProtectedStore.write("draft.txt", keepDrafts && !clinicalSafety ? transcript : "")
+    }
+
     func undo() async {
         guard phase == .idle, link.isConnected else { return }
+        // After a reconnect the computer's focus may be somewhere else entirely.
+        guard lastSentGeneration == link.connectionGeneration else {
+            lastSentCount = 0
+            error = "The bridge reconnected since that send, so Undo is off: it could erase text in another window."
+            return
+        }
         phase = .sending
         statusLine = "Undoing…"
         defer { phase = .idle }
@@ -452,4 +540,11 @@ final class AppModel: ObservableObject {
             otaState = .failed(error.localizedDescription)
         }
     }
+}
+
+/// What the confirm prompt shows: where the text goes and what will not survive.
+struct SendConfirmation: Equatable {
+    let destination: String
+    let characters: Int
+    let untypable: [String]
 }
