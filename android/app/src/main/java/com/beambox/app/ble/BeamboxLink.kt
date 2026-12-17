@@ -169,6 +169,10 @@ sealed interface LinkState {
         val protocolCompatible: Boolean? = null,
         val firmwareVersion: Int? = null,
         val supportsOta: Boolean = false,
+        /** The bridge's Bluetooth address. */
+        val address: String = "",
+        /** New on every connection, so a reconnect is never mistaken for the approved one. */
+        val session: Int = 0,
     ) : LinkState
     data class Error(val message: String) : LinkState
 }
@@ -224,6 +228,7 @@ class BeamboxLink(private val context: Context) {
     private var firmwareVersion: Int? = null
     private var mtu = 23
     private var discoveryStarted = false
+    private var connectionSession = 0
     private var deviceName = "Beambox"
     private var host = HostState.NoUsb
     private var undoable = 0
@@ -390,8 +395,11 @@ class BeamboxLink(private val context: Context) {
             if (g !== gatt) return
             if (d.uuid != Proto.CCCD) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                connectionSession++
                 _state.value = LinkState.Connected(
                     deviceName = deviceName,
+                    address = g.device.address,
+                    session = connectionSession,
                     host = host,
                     undoable = undoable,
                     firmwareVersion = firmwareVersion,

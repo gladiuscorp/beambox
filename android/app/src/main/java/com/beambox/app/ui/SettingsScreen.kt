@@ -399,10 +399,12 @@ internal fun SettingsScreen(
                 }
                 Text(
                     "For confidential dictation. Every send asks first and shows which bridge "
-                        + "and computer the text goes to. Never presses Enter, never pastes the "
-                        + "clipboard, never sends on its own, never erases text on the computer, "
-                        + "and warns about characters that cannot be typed. Nothing is saved on "
-                        + "the phone.",
+                        + "and computer the text goes to, and is called off if either changes. "
+                        + "Never presses Enter, Shift+Enter or Tab (line breaks become spaces), "
+                        + "never pastes the clipboard, never sends on its own, never erases text "
+                        + "on the computer, and warns about characters that cannot be typed. "
+                        + "Nothing from dictation is saved on the phone, and your edits do not "
+                        + "teach it corrections.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -412,12 +414,13 @@ internal fun SettingsScreen(
                 SwitchSetting("Send when dictation stops", settings.autoSend && !settings.clinicalSafety) {
                     if (!settings.clinicalSafety) onChange(settings.copy(autoSend = it))
                 }
-                SwitchSetting("New lines don't submit (Shift+Enter)", settings.softLineBreaks || settings.clinicalSafety) {
+                SwitchSetting("New lines don't submit (Shift+Enter)", settings.softLineBreaks && !settings.clinicalSafety) {
                     if (!settings.clinicalSafety) onChange(settings.copy(softLineBreaks = it))
                 }
                 Text(
                     "Saying \"new line\" or \"new paragraph\" types Shift+Enter, which adds a line "
-                        + "in documents and chat boxes without sending the message.",
+                        + "in documents and chat boxes without sending the message. Some forms still "
+                        + "submit on Shift+Enter, so Clinical Safety Mode types a space instead.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

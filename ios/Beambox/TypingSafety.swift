@@ -4,14 +4,45 @@ import Foundation
 /// submitting a form, pasting the clipboard, or losing characters silently.
 /// Same rules as Android's TypingSafety.kt; keep them in step.
 enum TypingSafety {
-    /// Spoken "new line" becomes Shift+Enter (firmware 4+), which adds a line
-    /// without submitting a chat box or form. Older firmware cannot type that,
-    /// so there it becomes a space rather than a bare Enter.
-    static func bridgeText(_ text: String, softBreaks: Bool, firmwareVersion: Int?) -> String {
-        guard softBreaks, text.contains("\n") else { return text }
-        let replacement: Character =
-            (firmwareVersion ?? 0) >= Proto.softBreakMinFirmware ? Proto.softBreak : " "
-        return String(text.map { $0 == "\n" ? replacement : $0 })
+    /// The text as the bridge should receive it.
+    ///
+    /// Line breaks of every kind (LF, CR, CRLF, VT, FF, NEL, U+2028/2029) are
+    /// treated alike. CRLF is one Character in Swift, so it is one break here.
+    /// - `strict` (Clinical Safety Mode): a space. Shift+Enter submits some
+    ///   forms and moves focus in others, so no break key is ever pressed.
+    /// - `softBreaks`: Shift+Enter (firmware 4+), which adds a line without
+    ///   submitting a chat box; older firmware gets a space, never a bare Enter.
+    /// - otherwise: a plain Enter.
+    /// Tab becomes a space in strict mode, so focus never jumps to another
+    /// field. Other control characters (raw cursor or soft-break bytes) never
+    /// come from dictation and could steer the cursor, so they become spaces.
+    static func bridgeText(_ text: String, softBreaks: Bool, firmwareVersion: Int?, strict: Bool = false) -> String {
+        let lineBreak: String
+        if strict { lineBreak = " " }
+        else if softBreaks {
+            lineBreak = (firmwareVersion ?? 0) >= Proto.softBreakMinFirmware ? String(Proto.softBreak) : " "
+        } else { lineBreak = "\n" }
+        var out = String.UnicodeScalarView()
+        let scalars = Array(text.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let v = scalars[i].value
+            i += 1
+            switch v {
+            case 0x0D:
+                if i < scalars.count, scalars[i].value == 0x0A { i += 1 }
+                out.append(contentsOf: lineBreak.unicodeScalars)
+            case 0x0A, 0x0B, 0x0C, 0x85, 0x2028, 0x2029:
+                out.append(contentsOf: lineBreak.unicodeScalars)
+            case 0x09:
+                out.append(strict ? " " : "\t")
+            case 0x00..<0x20, 0x7F:
+                out.append(" ")
+            default:
+                out.append(scalars[i - 1])
+            }
+        }
+        return String(out)
     }
 
     /// Characters the bridge would drop on this computer. Mirrors firmware typer.cpp.
@@ -22,9 +53,9 @@ enum TypingSafety {
             let cp = Int(scalar.value)
             let bad: Bool
             switch cp {
-            case 0x0A, 0x09, 0x0D: bad = false
+            // bridgeText turns every control character into a key or a space.
+            case ..<0x20, 0x7F, 0x85, 0x2028, 0x2029: bad = false
             case 0x20...0x7E: bad = layout == .uk && (cp == 0x5C || cp == 0x7C)
-            case ..<0x20: bad = true
             default:
                 if transliterated.contains(cp) { bad = false }
                 else if os == .linux { bad = false }
@@ -39,7 +70,9 @@ enum TypingSafety {
 
     /// Splits text into pieces of at most `maxBytes` UTF-8 bytes, breaking after
     /// whitespace where possible, so long dictation goes as several commits.
-    static func split(_ text: String, maxBytes: Int) -> [String] {
+    /// Returns nil if some single character is larger than `maxBytes` (an
+    /// absurd grapheme cluster), so the caller refuses before typing anything.
+    static func split(_ text: String, maxBytes: Int) -> [String]? {
         if text.utf8.count <= maxBytes { return [text] }
         var pieces: [String] = []
         var current = ""
@@ -47,24 +80,32 @@ enum TypingSafety {
         var lastBreak: String.Index?
         for ch in text {
             let n = String(ch).utf8.count
+            if n > maxBytes { return nil }
             if currentBytes + n > maxBytes, !current.isEmpty {
                 if let b = lastBreak {
-                    let head = String(current[..<b])
-                    let tail = String(current[b...])
-                    pieces.append(head)
-                    current = tail
+                    pieces.append(String(current[..<b]))
+                    current = String(current[b...])
+                    // The carried tail plus this character can still be too
+                    // big; then the tail goes on its own.
+                    if current.utf8.count + n > maxBytes {
+                        pieces.append(current)
+                        current = ""
+                    }
                 } else {
                     pieces.append(current)
                     current = ""
                 }
                 currentBytes = current.utf8.count
-                lastBreak = nil
+                lastBreak = nil  // the tail starts after the last whitespace, so it has none
             }
             current.append(ch)
             currentBytes += n
             if ch.isWhitespace { lastBreak = current.endIndex }
         }
         if !current.isEmpty { pieces.append(current) }
+        // Belt and braces: every piece must fit before the first one is sent.
+        guard pieces.allSatisfy({ !$0.isEmpty && $0.utf8.count <= maxBytes }),
+              pieces.joined() == text else { return nil }
         return pieces
     }
 
@@ -114,25 +155,48 @@ enum ProtectedStore {
         return String(data: data, encoding: .utf8)
     }
 
-    static func write(_ name: String, _ value: String) {
+    /// Returns false if the value could not be saved (or removed).
+    @discardableResult
+    static func write(_ name: String, _ value: String) -> Bool {
         var url = directory.appendingPathComponent(name)
         if value.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
+            do { try FileManager.default.removeItem(at: url) } catch {
+                return !FileManager.default.fileExists(atPath: url.path)
+            }
+            return true
         }
         // If the phone is locked mid-write the write fails; the text stays in
         // memory and is saved on the next change.
-        try? Data(value.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        do {
+            try Data(value.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        } catch {
+            return false
+        }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
+        return true
     }
 
     /// Moves a value out of UserDefaults (unencrypted, backed up) on first run.
-    static func migrate(defaultsKey: String, to name: String) {
+    /// The old copy is deleted only once the protected copy reads back intact.
+    /// Returns the value still sitting in UserDefaults if the move failed, so
+    /// the caller can keep using it this session and retry next launch.
+    static func migrate(defaultsKey: String, to name: String) -> String? {
         let defaults = UserDefaults.standard
-        guard let old = defaults.string(forKey: defaultsKey) else { return }
-        if read(name) == nil, !old.isEmpty { write(name, old) }
+        guard let old = defaults.string(forKey: defaultsKey) else { return nil }
+        if old.isEmpty {
+            defaults.removeObject(forKey: defaultsKey)
+            return nil
+        }
+        if let existing = read(name), !existing.isEmpty {
+            // A protected copy already exists: written after an earlier failed
+            // move, from this very value plus later edits, so it is the newer one.
+            defaults.removeObject(forKey: defaultsKey)
+            return nil
+        }
+        guard write(name, old), read(name) == old else { return old }
         defaults.removeObject(forKey: defaultsKey)
+        return nil
     }
 }

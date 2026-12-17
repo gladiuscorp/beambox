@@ -15,6 +15,14 @@ import java.io.File
 data class Draft(val transcript: String, val typedChars: Int)
 
 /**
+ * What of [transcript] was never typed: everything after the first [typedChars]
+ * characters. Only this is ever saved as a draft, so a restart cannot bring back
+ * sent text as if it were new and type it twice.
+ */
+fun unsentPart(transcript: String, typedChars: Int): String =
+    transcript.substring(typedChars.coerceIn(0, transcript.length))
+
+/**
  * Persists the transcript in app-private storage. Writes go to a temp file and
  * are renamed into place, so a crash mid-write leaves the previous draft intact.
  */

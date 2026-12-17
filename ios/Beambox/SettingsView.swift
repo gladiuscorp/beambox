@@ -169,7 +169,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Typing")
                 } footer: {
-                    Text("Clinical Safety Mode asks before every send and shows where the text goes; it never presses Enter, pastes, sends by itself or saves text on the phone. Shift+Enter line breaks add a line without submitting a chat or form. Set UK if @ swaps with quotes. Paste character sends Cmd/Ctrl+V for one tricky symbol, pasting whatever is on the computer's clipboard, which may be private. Raise keystroke delay if characters go missing. Stop on silence only sends by itself if \"Send when dictation stops\" is on.")
+                    Text("Clinical Safety Mode asks before every send, shows where the text goes and calls the send off if the bridge or settings change. It never presses Enter, Shift+Enter or Tab (line breaks become spaces), pastes, sends by itself, saves dictated text or learns corrections from your edits. Shift+Enter line breaks add a line without submitting a chat or form. Set UK if @ swaps with quotes. Paste character sends Cmd/Ctrl+V for one tricky symbol, pasting whatever is on the computer's clipboard, which may be private. Raise keystroke delay if characters go missing. Stop on silence only sends by itself if \"Send when dictation stops\" is on.")
                 }
 
                 if Config.bundledFirmwareURL != nil {

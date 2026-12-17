@@ -21,6 +21,9 @@ struct BeamboxApp: App {
                         .ignoresSafeArea()
                     }
                 }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase != .active { app.appLeftForeground() }
+                }
                 #if DEBUG
                 .task {
                     if let path = UserDefaults.standard.string(forKey: "BeamboxTestAudio") {

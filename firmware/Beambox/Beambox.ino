@@ -236,18 +236,34 @@ static bool gSealed = false;
 
 static bool loadSealed() {
   Preferences prefs;
-  prefs.begin("beambox", true);
+  // Fail closed: if storage cannot be read we cannot tell a sold board from a
+  // fresh one, so behave as sealed and keep the passkey off the serial port.
+  if (!prefs.begin("beambox", true)) return true;
   const bool sealed = prefs.getBool("sealed", false);
   prefs.end();
   return sealed;
 }
 
-static void sealBoard() {
+// Seals only if the flag and the passkey both read back from flash, so the
+// station never registers a board whose emailed code could change on reboot.
+// Returns a short reason on failure, nullptr on success.
+static const char* sealBoard(uint32_t passkey) {
   Preferences prefs;
-  prefs.begin("beambox", false);
-  prefs.putBool("sealed", true);
+  if (!prefs.begin("beambox", false)) return "storage unavailable";
+  const uint32_t stored = prefs.getUInt("passkey", 0);
+  if (stored != passkey) { prefs.end(); return "passkey not persisted"; }
+  if (prefs.putBool("sealed", true) == 0) { prefs.end(); return "write failed"; }
   prefs.end();
+  // Read back through a fresh handle rather than trusting the write call.
+  Preferences check;
+  if (!check.begin("beambox", true)) return "readback unavailable";
+  const bool sealed = check.getBool("sealed", false);
+  const uint32_t again = check.getUInt("passkey", 0);
+  check.end();
+  if (!sealed) return "readback not sealed";
+  if (again != passkey) return "passkey readback mismatch";
   gSealed = true;
+  return nullptr;
 }
 
 static uint32_t loadPasskey(bool& generated, bool forceNew = false) {
@@ -257,7 +273,9 @@ static uint32_t loadPasskey(bool& generated, bool forceNew = false) {
   generated = false;
   if (passkey < 100000 || passkey > 999999) {
     passkey = 100000 + (esp_random() % 900000);
-    prefs.putUInt("passkey", passkey);
+    if (prefs.putUInt("passkey", passkey) == 0) {
+      Serial.println("Beambox warning: passkey could not be saved; it will change on reboot.");
+    }
     generated = true;
   }
   prefs.end();
@@ -715,8 +733,16 @@ static void pollSerialCommands() {
     if (c == '\n' || c == '\r') {
       line[lineLen] = 0;
       if (strcmp(line, "BEAMBOX-SEAL") == 0) {
-        sealBoard();
-        Serial.println("Beambox sealed");
+        // Machine-readable replies for a seller's provisioning tool. It reboots the
+        // board afterwards and checks the boot banner before registering it.
+        const char* why = sealBoard(gPasskey);
+        if (why) Serial.printf("BEAMBOX-SEAL-FAILED %s\n", why);
+        else Serial.println("BEAMBOX-SEAL-OK");
+      } else if (strcmp(line, "BEAMBOX-REBOOT") == 0) {
+        Serial.println("BEAMBOX-REBOOTING");
+        Serial.flush();
+        delay(50);
+        ESP.restart();
       }
       lineLen = 0;
       continue;
@@ -882,7 +908,9 @@ void loop() {
     const bool ready = typerTargetReady();
     if (ready) {
       r = typerWriteUtf8(gBuf, commitLen);
-      if (commitEnter && !r.hostLost) { typerPressEnter(); r.keystrokes++; }
+      // Never submit text that did not arrive whole: a lost host or a dropped
+      // character means the field holds something other than what was approved.
+      if (commitEnter && !r.hostLost && !r.dropped) { typerPressEnter(); r.keystrokes++; }
     }
 
     taskENTER_CRITICAL(&gStateMux);

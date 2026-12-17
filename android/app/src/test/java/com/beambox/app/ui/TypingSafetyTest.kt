@@ -22,6 +22,33 @@ class TypingSafetyTest {
         assertEquals("a\nb", TypingSafety.bridgeText("a\nb", softBreaks = false, firmwareVersion = 4))
     }
 
+    @Test fun everyLineBreakFormIsOneSoftBreakAndLengthIsKept() {
+        val src = "a\r\nb\rc\nd\u2028e\u000Bf"
+        val out = TypingSafety.bridgeText(src, softBreaks = true, firmwareVersion = 4)
+        assertEquals(src.length, out.length)
+        assertEquals("a \u0015b\u0015c\u0015d\u0015e\u0015f", out)
+        assertFalse(out.any { it == '\n' || it == '\r' })
+    }
+
+    @Test fun clinicalModeLeavesNoKeyThatCanSubmitOrMoveFocus() {
+        // Reproduces the recheck: CRLF, bare CR and tab used to survive.
+        val src = "name\r\nDOB\rnext\tfield\nend\u0011\u0015\u007F\u0000"
+        val out = TypingSafety.bridgeText(src, softBreaks = true, firmwareVersion = 4, strict = true)
+        assertEquals(src.length, out.length)
+        assertTrue(out.none { it.code < 0x20 || it.code == 0x7F })
+        assertEquals("name  DOB next field end    ", out)
+    }
+
+    @Test fun plainModeCollapsesCrlfToOneEnter() {
+        val out = TypingSafety.bridgeText("a\r\nb", softBreaks = false, firmwareVersion = 4)
+        assertEquals(1, out.count { it == '\n' })
+        assertFalse('\r' in out)
+    }
+
+    @Test fun controlCharactersAreConvertedNotReportedUntypable() {
+        assertTrue(TypingSafety.untypable("a\u007Fb\u000Bc\u2028d", HostOs.MAC, HostLayout.Us).isEmpty())
+    }
+
     @Test fun ukLayoutFlagsBackslashAndPipe() {
         assertEquals(setOf("\\", "|"), TypingSafety.untypable("a\\b|c @", HostOs.WINDOWS, HostLayout.Uk))
         assertTrue(TypingSafety.untypable("a\\b|c", HostOs.WINDOWS, HostLayout.Us).isEmpty())

@@ -24,6 +24,7 @@ import com.beambox.app.audio.SileroVad
 import com.beambox.app.ble.BeamboxLink
 import com.beambox.app.ble.BridgeOperationException
 import com.beambox.app.ble.Discovered
+import com.beambox.app.ble.HostLayout
 import com.beambox.app.ble.HostOs
 import com.beambox.app.ble.HostState
 import com.beambox.app.ble.LinkState
@@ -198,18 +199,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val saved = settingsStore.flow.first()
             if (saved.keepDrafts && !saved.clinicalSafety) {
                 drafts.load()?.let { d ->
-                    if (_ui.value.transcript.isEmpty()) {
-                        reviewedText = d.transcript
-                        _ui.value = _ui.value.copy(transcript = d.transcript, typedChars = 0)
+                    // Older versions saved the whole box plus how much was typed;
+                    // only the part after that offset was never sent.
+                    val unsent = unsentPart(d.transcript, d.typedChars)
+                    if (_ui.value.transcript.isEmpty() && unsent.isNotEmpty()) {
+                        reviewedText = unsent
+                        _ui.value = _ui.value.copy(transcript = unsent, typedChars = 0)
                     }
                 }
             } else {
                 drafts.delete()
             }
             combine(_ui, _settings) { ui, st ->
-                // Sent text is never kept on disk; only what is still unsent is.
-                val unsent = ui.typedChars < ui.transcript.length
-                if (st.keepDrafts && !st.clinicalSafety && unsent) ui.transcript else ""
+                // Sent text is never kept on disk; only the unsent part after it
+                // is. Saving the whole box would bring sent text back as unsent
+                // after a restart, and a Send would type it a second time.
+                val unsent = unsentPart(ui.transcript, ui.typedChars)
+                if (st.keepDrafts && !st.clinicalSafety && TranscriptText.hasContent(unsent)) unsent else ""
             }
                 .distinctUntilChanged()
                 .collect { text -> if (text.isEmpty()) drafts.delete() else drafts.save(Draft(text, 0)) }
@@ -376,6 +382,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Saves every word the user corrected since the model last wrote or they last confirmed. */
     private fun learnFromEdits() {
         val text = _ui.value.transcript
+        // Clinical Safety Mode keeps nothing from dictation on the phone, and a
+        // learned rule would hold words (patient names) from it in settings.
+        if (_settings.value.clinicalSafety) {
+            reviewedText = text
+            return
+        }
         val fresh = Corrections.learn(reviewedText, text) - _settings.value.corrections.toSet()
         reviewedText = text
         if (fresh.isEmpty()) return
@@ -869,41 +881,138 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(phase = Phase.IDLE, countdown = 0, statusLine = "Cancelled")
     }
 
-    /** Typing goes ahead only after the user saw where it goes. */
-    fun confirmSend() {
-        _ui.value = _ui.value.copy(confirmSend = null)
-        send(confirmed = true)
+    /**
+     * What a send was approved against: the text, the exact bridge connection and
+     * the typing options. The phone cannot know which window on the computer has
+     * focus; it can only refuse when anything it does know has changed.
+     */
+    private data class SendApproval(
+        val transcript: String,
+        val typedChars: Int,
+        val address: String,
+        val session: Int,
+        val options: SendOptions,
+    )
+
+    private data class SendOptions(
+        val hostOs: HostOs,
+        val hostLayout: HostLayout,
+        val outputTarget: OutputTarget,
+        val keyDelayMs: Int,
+        val pressEnter: Boolean,
+        val pasteChar: Char?,
+        val softBreaks: Boolean,
+        val clinical: Boolean,
+    )
+
+    private var pendingApproval: SendApproval? = null
+
+    private fun currentOptions(s: Settings = _settings.value) = SendOptions(
+        s.hostOs, s.hostLayout, s.outputTarget, s.keyDelayMs, s.effectivePressEnter,
+        s.effectivePasteChar.firstOrNull(), s.effectiveSoftBreaks, s.clinicalSafety,
+    )
+
+    private fun currentApproval(): SendApproval {
+        val conn = link.state.value as? LinkState.Connected
+        return SendApproval(
+            _ui.value.transcript, _ui.value.typedChars,
+            conn?.address ?: "", conn?.session ?: -1, currentOptions(),
+        )
     }
 
-    fun dismissSendConfirmation() { _ui.value = _ui.value.copy(confirmSend = null) }
+    /** Why [approved] no longer holds, or null if it still does. */
+    private fun approvalProblem(approved: SendApproval, checkText: Boolean): String? {
+        val conn = link.state.value as? LinkState.Connected
+        return when {
+            conn == null || conn.session != approved.session || conn.address != approved.address ->
+                "The bridge disconnected or reconnected"
+            currentOptions() != approved.options -> "Typing settings changed"
+            checkText && (_ui.value.transcript != approved.transcript ||
+                _ui.value.typedChars != approved.typedChars) -> "The text changed"
+            else -> null
+        }
+    }
 
-    fun send(confirmed: Boolean = false) {
+    /** Typing goes ahead only after the user saw where it goes, and only if nothing changed since. */
+    fun confirmSend() {
+        _ui.value = _ui.value.copy(confirmSend = null)
+        val approved = pendingApproval ?: return
+        pendingApproval = null
+        approvalProblem(approved, checkText = true)?.let { problem ->
+            _ui.value = _ui.value.copy(error = "$problem since you confirmed. Nothing was typed; check and send again.")
+            return
+        }
+        startSend(approved)
+    }
+
+    fun dismissSendConfirmation() {
+        pendingApproval = null
+        _ui.value = _ui.value.copy(confirmSend = null)
+    }
+
+    /**
+     * The app left the screen: a countdown or an unanswered confirmation no longer
+     * reflects what the user is looking at, so neither goes ahead. Typing that has
+     * already started is left to finish its current piece and checks again.
+     */
+    fun onAppBackgrounded() {
+        if (pendingApproval != null || _ui.value.confirmSend != null) {
+            pendingApproval = null
+            _ui.value = _ui.value.copy(confirmSend = null, statusLine = "Send cancelled: the app left the screen")
+        }
+        if (_ui.value.phase == Phase.COUNTDOWN) {
+            sendJob?.cancel()
+            sendJob = null
+            _ui.value = _ui.value.copy(
+                phase = Phase.IDLE, countdown = 0,
+                statusLine = "Send cancelled: the app left the screen",
+            )
+        }
+    }
+
+    fun send() {
         val plan = SendPlan.of(_ui.value.transcript, _ui.value.typedChars)
+        val text = plan.text
+        if (!TranscriptText.hasContent(text) || _ui.value.phase !in setOf(Phase.IDLE)) return
+        val approval = currentApproval()
+        val st = _settings.value
+        val untypable = TypingSafety.untypable(text, st.hostOs, st.hostLayout)
+        if (st.clinicalSafety && untypable.isNotEmpty()) {
+            // Confidential text must arrive whole: refuse rather than type it with gaps.
+            _ui.value = _ui.value.copy(
+                error = "This computer cannot type ${untypable.joinToString(" ")}. Edit them out, then send.",
+            )
+            return
+        }
+        if (st.clinicalSafety || untypable.isNotEmpty()) {
+            val conn = link.state.value as? LinkState.Connected
+            val via = if (st.outputTarget == OutputTarget.Bluetooth) "as a Bluetooth keyboard" else "over its USB cable"
+            val os = when (st.hostOs) { HostOs.MAC -> "Mac"; HostOs.WINDOWS -> "Windows"; HostOs.LINUX -> "Linux" }
+            pendingApproval = approval
+            _ui.value = _ui.value.copy(
+                confirmSend = SendConfirmation(
+                    destination = if (conn == null) "No bridge connected"
+                        else "${conn.deviceName}, typing $via into whichever window has focus on the $os " +
+                            "computer (${st.hostLayout.label} layout)",
+                    characters = text.length,
+                    untypable = untypable,
+                ),
+            )
+            return
+        }
+        startSend(approval)
+    }
+
+    private fun startSend(approved: SendApproval) {
+        // Everything below comes from the approval, never from live state.
+        val plan = SendPlan.of(approved.transcript, approved.typedChars)
         val text = plan.text
         val resending = plan.resending
         if (!TranscriptText.hasContent(text) || _ui.value.phase !in setOf(Phase.IDLE)) return
-        if (!confirmed) {
-            val st = _settings.value
-            val untypable = TypingSafety.untypable(text, st.hostOs, st.hostLayout)
-            if (st.clinicalSafety || untypable.isNotEmpty()) {
-                val conn = link.state.value as? LinkState.Connected
-                val via = if (st.outputTarget == OutputTarget.Bluetooth) "as a Bluetooth keyboard" else "over its USB cable"
-                val os = when (st.hostOs) { HostOs.MAC -> "Mac"; HostOs.WINDOWS -> "Windows"; HostOs.LINUX -> "Linux" }
-                _ui.value = _ui.value.copy(
-                    confirmSend = SendConfirmation(
-                        destination = if (conn == null) "No bridge connected"
-                            else "${conn.deviceName}, typing $via into the $os computer's focused window " +
-                                "(${st.hostLayout.label} layout)",
-                        characters = text.length,
-                        untypable = untypable,
-                    ),
-                )
-                return
-            }
-        }
         learnFromEdits()
         // The mirror counts from where this send starts: the whole text for a repeat.
-        val typedBefore = if (resending) 0 else _ui.value.typedChars
+        val typedBefore = if (resending) 0 else approved.typedChars
+        val opts = approved.options
 
         sendJob = viewModelScope.launch {
             val initialConnection = link.state.value as? LinkState.Connected
@@ -930,6 +1039,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     for (n in lead downTo 1) {
                         _ui.value = _ui.value.copy(countdown = n, statusLine = "Typing in $n…")
                         delay(1000)
+                        approvalProblem(approved, checkText = true)?.let { problem ->
+                            _ui.value = _ui.value.copy(
+                                phase = Phase.IDLE, countdown = 0, statusLine = "",
+                                error = "$problem during the countdown. Nothing was typed.",
+                            )
+                            return@launch
+                        }
                     }
                     _ui.value = _ui.value.copy(countdown = 0)
                 }
@@ -952,9 +1068,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 return@launch
             }
-            val s = _settings.value
-            if (!link.applySettings(s.hostOs, s.keyDelayMs, s.effectivePressEnter, false,
-                s.outputTarget, s.effectivePasteChar.firstOrNull(), s.hostLayout)) {
+            approvalProblem(approved, checkText = true)?.let { problem ->
+                _ui.value = _ui.value.copy(
+                    phase = Phase.IDLE, statusLine = "",
+                    error = "$problem. Nothing was typed; check and send again.",
+                )
+                return@launch
+            }
+            if (!link.applySettings(opts.hostOs, opts.keyDelayMs, opts.pressEnter, false,
+                opts.outputTarget, opts.pasteChar, opts.hostLayout)) {
                 _ui.value = _ui.value.copy(
                     phase = Phase.IDLE,
                     statusLine = "",
@@ -972,16 +1094,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var failure: Throwable? = null
             for ((i, piece) in pieces.withIndex()) {
                 val last = i == pieces.lastIndex
-                if (pieces.size > 1 && !link.applySettings(s.hostOs, s.keyDelayMs,
-                        s.effectivePressEnter && last, false, s.outputTarget,
-                        s.effectivePasteChar.firstOrNull(), s.hostLayout)
+                // Re-check before every piece: a reconnect may mean another
+                // computer, and changed options mean a different approval.
+                approvalProblem(approved, checkText = false)?.let { problem ->
+                    failure = IllegalStateException("$problem while typing")
+                }
+                if (failure != null) break
+                if (pieces.size > 1 && !link.applySettings(opts.hostOs, opts.keyDelayMs,
+                        opts.pressEnter && last, false, opts.outputTarget,
+                        opts.pasteChar, opts.hostLayout)
                 ) {
                     failure = IllegalStateException("Could not apply bridge settings")
                     break
                 }
                 val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
                 val fw = (link.state.value as? LinkState.Connected)?.firmwareVersion
-                val wire = TypingSafety.bridgeText(piece, s.effectiveSoftBreaks, fw)
+                val wire = TypingSafety.bridgeText(piece, opts.softBreaks, fw, strict = opts.clinical)
                 val result = link.sendText(wire) { p ->
                     val pct = ((sentBytes + p * pieceBytes) / totalBytes * 100).roundToInt()
                     _ui.value = _ui.value.copy(statusLine = "Sending $pct%")

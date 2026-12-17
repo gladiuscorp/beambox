@@ -41,6 +41,12 @@ class MainActivity : FragmentActivity() {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
     }
 
+    override fun onStop() {
+        super.onStop()
+        // A send countdown or confirmation must not go ahead while the app is out of sight.
+        vm.onAppBackgrounded()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Keep dictated text out of the recent-apps thumbnail. Screenshots still work.

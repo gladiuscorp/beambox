@@ -360,7 +360,9 @@ TypeResult typerWriteUtf8(const uint8_t* buf, size_t len) {
       else r.dropped++;
       continue;
     }
-    if (cp < 0x20) { continue; }  // other control chars: drop silently
+    // Other control characters have no safe keystroke. Report them as dropped
+    // so the phone hears about it and no final Enter follows.
+    if (cp < 0x20 || cp == 0x7F) { r.dropped++; continue; }
 
     if (const char* sub = translit(cp)) {
       // One codepoint can expand to several characters ("--" for an em dash),

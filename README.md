@@ -231,7 +231,8 @@ With **Convert spoken punctuation** enabled, “period,” “comma,” “quest
 “Next paragraph” presses Enter once, including when spoken by itself. “New paragraph”
 and “paragraph break” insert a blank line (two Enter presses).
 MedASR's known malformed markers `{next} para}graph}` and `{next para}graph}`
-also become one Enter.
+also become one Enter. With Clinical Safety Mode on, every line break and tab is typed as a
+space instead, because Enter, Shift+Enter and Tab can submit a form or move to another field.
 
 The chip next to the settings icon reads **Ready** only when the ESP32 is both connected to
 the phone *and* enumerated by a host. **No USB** means it is powered but not plugged into a
@@ -292,7 +293,11 @@ Japanese will not work.
 into your computer. The firmware therefore requires a bonded, authenticated, MITM-protected
 link, and the app bonds explicitly before writing. Pairing uses a random per-device passkey
 stored in NVS, which only someone holding the board can read over its UART port. A
-seller can seal a board (`BEAMBOX-SEAL` on UART) so it never prints the passkey again.
+seller can seal a board (`BEAMBOX-SEAL` on UART) so it never prints the passkey again. The
+board replies `BEAMBOX-SEAL-OK` only after the sealed flag and the passkey both read back from
+flash (otherwise `BEAMBOX-SEAL-FAILED <reason>`); a provisioning tool should then send
+`BEAMBOX-REBOOT` and confirm the boot banner says it is sealed before recording the board.
+If its storage cannot be read, a board behaves as sealed and keeps the passkey to itself.
 Bluetooth firmware updates must carry an ECDSA P-256 signature (see `tools/firmware_signing.py`). Do not relax `setSecurityAuth`.
 
 **Model download.** Weights come from a pinned whisper.cpp revision on HuggingFace over

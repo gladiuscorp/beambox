@@ -11,17 +11,47 @@ import com.beambox.app.ble.Proto
  */
 object TypingSafety {
     /**
-     * The text as the bridge should receive it. Spoken "new line" / "new paragraph"
-     * becomes Shift+Enter, which adds a line without submitting a chat box or form.
-     * Firmware before 4 cannot type that, so there a line break becomes a space
-     * rather than a bare Enter. Length is unchanged, so typed counts still line up.
+     * The text as the bridge should receive it. Every UTF-16 unit maps to exactly
+     * one unit, so the app's typed counts and host erasing still line up.
+     *
+     * Line breaks of every kind (LF, CR, CRLF, VT, FF, NEL, U+2028/2029) are
+     * treated alike:
+     *  - [strict] (Clinical Safety Mode): a space. Shift+Enter submits some forms
+     *    and moves focus in others, so no break key is ever pressed there.
+     *  - [softBreaks]: Shift+Enter (firmware 4+), which adds a line without
+     *    submitting a chat box; older firmware gets a space instead of Enter.
+     *  - otherwise: a plain Enter.
+     * Tab becomes a space in strict mode, so focus never jumps to another field.
+     * Other control characters (including raw cursor and soft-break bytes) never
+     * come from dictation and could steer the cursor, so they become spaces.
      */
-    fun bridgeText(text: String, softBreaks: Boolean, firmwareVersion: Int?): String {
-        if (!softBreaks || '\n' !in text) return text
-        val replacement =
-            if ((firmwareVersion ?: 0) >= Proto.SOFT_BREAK_MIN_FIRMWARE) Proto.SOFT_BREAK else ' '
-        return text.replace('\n', replacement)
+    fun bridgeText(text: String, softBreaks: Boolean, firmwareVersion: Int?, strict: Boolean = false): String {
+        val soft = (firmwareVersion ?: 0) >= Proto.SOFT_BREAK_MIN_FIRMWARE
+        val lineBreak = when {
+            strict -> ' '
+            softBreaks -> if (soft) Proto.SOFT_BREAK else ' '
+            else -> '\n'
+        }
+        val out = StringBuilder(text.length)
+        for (i in text.indices) {
+            val c = text[i]
+            out.append(
+                when {
+                    // CRLF is one break: the CR becomes a space so only one key fires.
+                    c == '\r' && i + 1 < text.length && text[i + 1] == '\n' -> ' '
+                    isLineBreak(c) -> lineBreak
+                    c == '\t' -> if (strict) ' ' else '\t'
+                    c.code < 0x20 || c.code == 0x7F -> ' '
+                    else -> c
+                },
+            )
+        }
+        return out.toString()
     }
+
+    private fun isLineBreak(c: Char) =
+        c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C' ||
+            c == '\u0085' || c == '\u2028' || c == '\u2029'
 
     /**
      * Characters the bridge would drop on this computer, so the app can warn before
@@ -34,9 +64,9 @@ object TypingSafety {
             val cp = text.codePointAt(i)
             i += Character.charCount(cp)
             val bad = when {
-                cp == '\n'.code || cp == '\t'.code || cp == '\r'.code -> false
+                // bridgeText turns every control character into a key or a space.
+                cp < 0x20 || cp == 0x7F || cp == 0x85 || cp == 0x2028 || cp == 0x2029 -> false
                 cp in 0x20..0x7E -> layout == HostLayout.Uk && (cp == '\\'.code || cp == '|'.code)
-                cp < 0x20 -> true
                 cp in TRANSLITERATED -> false
                 os == HostOs.LINUX -> false            // Ctrl+Shift+U escape
                 os == HostOs.WINDOWS -> cp > 0xFF      // Alt codes reach Latin-1 only

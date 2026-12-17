@@ -91,6 +91,18 @@ class SendPlanTest {
     }
 
     @Test
+    fun `a draft keeps only what was never sent`() {
+        // Send A, dictate B: a restart must offer B alone, not A+B as unsent.
+        val transcript = "Patient seen today. Plan discharge."
+        val sentA = "Patient seen today.".length
+        assertEquals(" Plan discharge.", unsentPart(transcript, sentA))
+        assertEquals("", unsentPart(transcript, transcript.length))
+        assertEquals(transcript, unsentPart(transcript, 0))
+        // A legacy draft with a stale offset past the end is treated as fully sent.
+        assertEquals("", unsentPart("short", 50))
+    }
+
+    @Test
     fun `short text is one piece`() {
         assertEquals(listOf("hello world"), splitForBridge("hello world", 8192))
     }

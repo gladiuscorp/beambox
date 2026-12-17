@@ -20,7 +20,7 @@
 
 // Monotonically increasing bridge firmware version. Android compares this
 // against its bundled Beambox.ino.bin to offer one-tap BLE OTA updates.
-#define BMB_FW_VERSION 4
+#define BMB_FW_VERSION 5
 
 // Firmware embeds this tag so anyone holding an image (the apps, this board
 // checking an OTA) can read its version from the bytes themselves.
